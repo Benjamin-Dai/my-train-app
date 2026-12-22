@@ -14,7 +14,7 @@
     <meta property="og:url" content="https://benjamindai-train-app.vercel.app/">
     <meta property="og:type" content="website">
     <link rel="manifest" href="/manifest.json">
-    <meta name="theme-color" content="#151517">
+    <meta name="theme-color" content="#000000">
     <link rel="apple-touch-icon" href="/icon.png">
     <link rel="icon" type="image/png" href="/icon.png">
 
@@ -57,7 +57,7 @@
         <div class="header">
             <div class="header-static-part">
                 <div class="topbar">
-                    <div class="app-title" onclick="handleLogoClick()"><svg class="logo-back" width="10" height="10" viewBox="0 0 10 10" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><path d="M6.5 1.5L3 5l3.5 3.5"/></svg>TRAIN LIVE</div>
+                    <div class="app-title" onclick="handleLogoClick()"><svg class="logo-back" width="10" height="10" viewBox="0 0 10 10" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><path d="M6.5 1.5L3 5l3.5 3.5"/></svg><span class="mark-small">TRAIN LIVE</span><span class="mark-big" aria-hidden="true"><span>TRAIN</span><span class="mark-live">LIVE</span></span></div>
                     <div class="top-actions">
                         <button id="btnInstall" class="text-btn" onclick="handleInstall()">安裝</button>
                         <button class="icon-btn" onclick="openMenu()" aria-label="選單">
@@ -97,7 +97,6 @@
                     <div>
                         <span id="statusMsg" class="status-left"></span><span id="updateTime" class="status-right"></span><span id="suspNote" class="status-right"></span>
                     </div>
-                    <button id="btnShowAll" class="toggle" onclick="toggleShowAll()"></button>
                 </div>
             </div>
             <div id="stickyPlaceholder"></div>

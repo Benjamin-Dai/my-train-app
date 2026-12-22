@@ -3,8 +3,8 @@
   "short_name": "TRAIN LIVE",
   "start_url": "/",
   "display": "standalone",
-  "background_color": "#151517",
-  "theme_color": "#151517",
+  "background_color": "#000000",
+  "theme_color": "#000000",
   "description": "台鐵即時時刻表，誤點自動計算",
   "icons": [
     {
