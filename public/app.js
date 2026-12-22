@@ -330,6 +330,7 @@ function setUiLockedUntil(v){localStorage.setItem(LS_UI_LOCK,v);}
 function updateToggleBtns() {
     document.getElementById('fmt24').classList.toggle('on', is24Hour);
     document.getElementById('fmt12').classList.toggle('on', !is24Hour);
+    document.body.classList.toggle('h12', !is24Hour);
     // 「顯示已發車」的文字在 renderCards 依班次數更新
 }
 
@@ -839,7 +840,7 @@ function getSkeletonHTML() {
     const lastCount = parseInt(localStorage.getItem(LS_SKELETON_COUNT) || "3");
     const count = Math.min(Math.max(lastCount, 3), 8);
     let html = '';
-    for(let i=0; i<count; i++) html += `<div class="skeleton-row"><div class="sk-line sk-main"></div><div class="sk-line sk-sub"></div></div>`;
+    for(let i=0; i<count; i++) html += `<div class="skeleton-row"><div class="sk-line sk-sub"></div><div class="sk-line sk-main"></div></div>`;
     return html;
 }
 
@@ -988,6 +989,37 @@ function getStrictDateStr(ts) {
     return `${d.getFullYear()}-${String(d.getMonth()+1).padStart(2,'0')}-${String(d.getDate()).padStart(2,'0')}`;
 }
 
+// 車種色照官方色畫在左邊色條；普悠瑪暗紅、區間藍當文字在黑底上太暗，文字用亮一點的同色系
+const TYPE_TEXT = { '#9c1637': '#db4f70', '#0076b2': '#3a97d0' };
+// 坐多久：用（加上誤點後的）發車和抵達時間相減，跨日也算得對
+function rideMinutes(dep, arr) {
+    const m = t => { const [h, x] = String(t).split(':').map(Number); return h * 60 + x; };
+    const d = m(arr) - m(dep);
+    return isNaN(d) ? null : (d + 1440) % 1440;
+}
+function rideText(min) {
+    if (min === null) return '';
+    const h = Math.floor(min / 60), m = min % 60;
+    return [h ? `${h} 時` : '', m || !h ? `${m} 分` : ''].filter(Boolean).join(' ');
+}
+// 還沒開的車裡最早到的那班。就是下一班的話不用標，回傳 null
+function findFirstArriving(trains, nowSec) {
+    const next = trains.filter(t => t.sort_key >= nowSec && rideMinutes(t.act_dep, t.act_arr) !== null);
+    if (next.length < 2) return null;
+    const arrive = t => t.sort_key + rideMinutes(t.act_dep, t.act_arr) * 60;
+    const best = next.reduce((a, b) => arrive(b) < arrive(a) ? b : a);
+    return best === next[0] ? null : best;
+}
+// 一班車的內容，真的班次和教學示範共用
+function rowInner({ type, color, no, dep, arr, plus1, side, led, first }) {
+    return `${led ? '<div class="led"><div class="led-dot top"></div><div class="led-dot bottom"></div></div>' : ''}
+                    <div class="r-meta"><span class="r-type" style="color:${TYPE_TEXT[color.toLowerCase()] || color}">${type}</span><span>${no}</span></div>
+                    <div class="r-dep">${formatTime(dep)}</div>
+                    <div class="r-ride">${rideText(rideMinutes(dep, arr))}${first ? '<b>最早到</b>' : ''}</div>
+                    <div class="r-arr">${formatTime(arr)}${plus1 || ''}</div>
+                    <div class="r-side">${side || ''}</div>`;
+}
+
 function renderCards(data) {
     currentTrainData = data; 
     if(data.trains) localStorage.setItem(LS_SKELETON_COUNT, data.trains.length);
@@ -1033,6 +1065,7 @@ function renderCards(data) {
         return;
     }
 
+    const firstArriving = findFirstArriving(trains, nowSec);
     let html = '';
     let shown = 0, anyArriving = false, foundFirstActive = false, shownDivider = false;
     trains.forEach(t => {
@@ -1062,7 +1095,6 @@ function renderCards(data) {
         if (isLate) cls.push('late');
         if (isArriving) cls.push('arriving');
 
-        const led = isArriving ? '<div class="led"><div class="led-dot top"></div><div class="led-dot bottom"></div></div>' : '';
         const typeColor = t.color && t.color.toLowerCase() !== '#ffffff' ? t.color : '#ddd';
         const side = isDeparted ? '已發車' : (isLate ? `晚 ${t.delay} 分<span class="o">原定 ${formatTime(t.sch_dep)}</span>` : '');
         const url = `https://railway.chienwen.net/taiwan/train/TRA-${encodeURIComponent(t.no)}/live`;
@@ -1071,10 +1103,7 @@ function renderCards(data) {
         const plus1 = nextDayArr ? '<sup class="d1" aria-label="隔天">+1</sup>' : '';
 
         html += `<a class="${cls.join(' ')}" style="--tc:${typeColor}" href="${url}" target="_blank" rel="noopener" ${activeId} onclick="return openTrainLink(event, this)">
-                    ${led}
-                    <div class="r-time"><span class="r-dep">${formatTime(t.act_dep)}</span><span class="r-arr">${formatTime(t.act_arr)}${plus1}</span></div>
-                    <div class="r-meta"><span class="r-type" style="color:${typeColor}">${t.type}</span><span>${t.no}</span></div>
-                    <div class="r-side">${side}</div>
+                    ${rowInner({ type: t.type, color: typeColor, no: t.no, dep: t.act_dep, arr: t.act_arr, plus1, side, led: isArriving, first: t === firstArriving })}
                     <span class="sr-only">（外部網站，開新分頁）</span>
                 </a>`;
         shown++;
@@ -1763,15 +1792,12 @@ function modalOpen() { return document.getElementById('aboutModal').style.displa
 // 教學用的示範班次（不依賴真實資料，每一步都看得到）
 function demoRow({ type, color, no, dep, arr, late, orig, led, tap }) {
     return `<div class="row${late ? ' late' : ''}${tap ? ' tap' : ''}" style="--tc:${color}">
-                ${led ? '<div class="led"><div class="led-dot top"></div><div class="led-dot bottom"></div></div>' : ''}
-                <div class="r-meta"><span class="r-type" style="color:${color}">${type}</span><span>${no}</span></div>
-                <div class="r-time"><span class="r-dep">${formatTime(dep)}</span><span class="r-arr">${formatTime(arr)}</span></div>
-                <div class="r-side">${late ? `晚 ${late} 分<span class="o">原定 ${formatTime(orig)}</span>` : ''}</div>
+                ${rowInner({ type, color, no, dep, arr, led, side: late ? `晚 ${late} 分<span class="o">原定 ${formatTime(orig)}</span>` : '' })}
             </div>`;
 }
 const COACH_STEPS = [
     { demo: [{ type: '自強號', color: '#DF3F1F', no: '117', dep: '16:01', arr: '16:51' }],
-      text: '<b>大字是發車時間</b>，箭頭後面是抵達時間。' },
+      text: '<b>大字是發車時間</b>，箭頭後面是抵達時間，上面是要坐多久。' },
     { demo: [{ type: '自強號', color: '#DF3F1F', no: '117', dep: '16:01', arr: '16:51' },
              { type: '區間車', color: '#0076B2', no: '3175', dep: '16:08', arr: '16:58', late: 5, orig: '16:03' }],
       text: '<span class="late">黃色</span>是誤點的車，顯示的時間<b>已經加上誤點</b>。' },
