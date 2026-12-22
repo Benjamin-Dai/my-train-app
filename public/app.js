@@ -331,6 +331,7 @@ function updateToggleBtns() {
     document.getElementById('fmt24').classList.toggle('on', is24Hour);
     document.getElementById('fmt12').classList.toggle('on', !is24Hour);
     document.body.classList.toggle('h12', !is24Hour);
+    // 「顯示已發車」的文字在 renderCards 依班次數更新
 }
 
 function toggleTimeFormat() { setTimeFormat(!is24Hour); }
@@ -714,8 +715,6 @@ function updateActionButton() {
     }
     btnAction.innerHTML = html;
     btnAction.disabled = disabled;
-    // 已經有結果（或正在查）時縮成一小顆，跟更新時間同一行；換站後變回整條的「查詢」
-    sticky.classList.toggle('compact', isFetching || routeIsCurrent());
 
     const needTick = (uL > now) || (sL > now);
     if (needTick && !actionTicker) actionTicker = setInterval(updateActionButton, 1000);
@@ -855,7 +854,7 @@ async function fetchData(mode) {
         list.innerHTML = getSkeletonHTML(); 
         list.style.opacity="1"; 
     }
-    statusMsg.innerText="";   // 按鈕上已經寫「載入中」
+    statusMsg.innerText="載入中..."; 
     if(retryTimer){clearTimeout(retryTimer);retryTimer=null;}
 
     const s=startStation.value; const e=endStation.value; 
@@ -1026,6 +1025,7 @@ function renderCards(data) {
     if(data.trains) localStorage.setItem(LS_SKELETON_COUNT, data.trains.length);
 
     const elTools = document.getElementById('rowTools');
+    const btnAll = document.getElementById('btnShowAll');
     const trains = data.trains || [];
     const originalCount = (data.stats && data.stats.original_count) ? data.stats.original_count : 0;
     elTools.style.display = (trains.length > 0 || originalCount > 0) ? 'flex' : 'none';
@@ -1043,10 +1043,13 @@ function renderCards(data) {
     // 已發車超過 10 分鐘的班次預設收起來
     const hiddenCount = trains.filter(t => Math.floor((t.sort_key - nowSec) / 60) < -10).length;
     const CHEVRON = '<svg width="10" height="10" viewBox="0 0 10 10" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M2 3.5l3 3 3-3"/></svg>';
-    // 放在列表最上面：已發車的班次就是從這裡展開
-    const foldBtn = hiddenCount > 0
-        ? `<button class="fold-departed${isShowAll ? ' open' : ''}" onclick="toggleShowAll()">${isShowAll ? '收起已發車' : `顯示 ${hiddenCount} 班已發車`}${CHEVRON}</button>` : '';
-    const firstArriving = findFirstArriving(trains, nowSec);
+    if (hiddenCount > 0) {
+        btnAll.style.display = 'inline-flex';
+        btnAll.innerHTML = (isShowAll ? '收起已發車' : `顯示 ${hiddenCount} 班已發車`) + CHEVRON;
+        btnAll.classList.toggle('active', isShowAll);
+    } else {
+        btnAll.style.display = 'none';
+    }
 
     const loadNextBtn = (isLateNight && !isNextDayLoaded)
         ? `<button id="btnLoadNext" class="load-next" onclick="handleLoadNextDay()">載入明天的班次</button>` : '';
@@ -1062,7 +1065,8 @@ function renderCards(data) {
         return;
     }
 
-    let html = foldBtn;
+    const firstArriving = findFirstArriving(trains, nowSec);
+    let html = '';
     let shown = 0, anyArriving = false, foundFirstActive = false, shownDivider = false;
     trains.forEach(t => {
         const diffSec = t.sort_key - nowSec;
@@ -1083,7 +1087,7 @@ function renderCards(data) {
         if (!isDeparted && !foundFirstActive) {
             activeId = 'id="firstActive"'; foundFirstActive = true;
             // 展開後畫面停在這裡，收起按鈕放在已發車和還沒發車中間，不用往上滑找
-            if (isShowAll && hiddenCount > 0) html += foldBtn;
+            if (isShowAll && hiddenCount > 0) html += `<button class="fold-departed" onclick="toggleShowAll()">收起已發車${CHEVRON}</button>`;
         }
 
         const cls = ['row'];
@@ -1105,7 +1109,7 @@ function renderCards(data) {
         shown++;
     });
 
-    if (shown === 0) html = foldBtn + `<div class="message">目前沒有要發車的班次</div>`;
+    if (shown === 0) html = `<div class="message">目前沒有要發車的班次</div>`;
 
     const tips = [];
     if (anyArriving) tips.push('<span class="led inline"><span class="led-dot top"></span><span class="led-dot bottom"></span></span>10 分鐘內發車');
@@ -1567,7 +1571,7 @@ function renderFavs() {
     // 首頁的收藏清單
     if (!favs.length) homeEditing = false;
     homeFavs.classList.toggle('editing', homeEditing);
-    if (!favs.length) { homeFavs.innerHTML = `<div class="home-favs-head"><span>收藏</span></div><div class="home-favs-empty">查詢後按 ＋，路線會留在這裡</div>`; return; }
+    if (!favs.length) { homeFavs.innerHTML = `<div class="home-favs-empty">目前無收藏路線</div>`; return; }
     homeFavs.innerHTML = `<div class="home-favs-head"><span>收藏</span><button class="${homeEditing ? 'done' : ''}" onclick="toggleHomeEdit()">${homeEditing ? '完成' : '編輯'}</button></div>` +
         favs.map((r, i) => `<div class="home-fav" data-i="${i}">
             <button class="swipe-del" onclick="deleteFavorite(${i})" tabindex="-1" aria-hidden="true">刪除</button>
@@ -1605,12 +1609,10 @@ function toggleRecent() {
 }
 function renderRecent() {
     const on = recentOn();
-    const rows = on ? getRecent().filter(r => !isFavorite(r.start, r.end) && STATION_INDEX[r.start] && STATION_INDEX[r.end]).slice(0, 3) : [];
-    // 首頁什麼路線都沒有時，封面的路線拉長，把空白用掉
-    document.body.classList.toggle('bare', !rows.length && !getFavs().length);
     document.getElementById('menuRecentSw').classList.toggle('off', !on);
     homeRecent.classList.toggle('off', !on);
     if (!on) { homeRecent.innerHTML = `<button onclick="toggleRecent()" aria-label="開啟搜尋紀錄">搜尋紀錄<span class="rec-sw off"></span></button>`; return; }
+    const rows = getRecent().filter(r => !isFavorite(r.start, r.end) && STATION_INDEX[r.start] && STATION_INDEX[r.end]).slice(0, 3);
     homeRecent.innerHTML = `<div class="home-recent-head"><span>最近</span><div class="recent-acts">` +
         (rows.length ? `<button onclick="clearRecent()">清除</button><i></i>` : '') +
         `<button onclick="toggleRecent()" aria-label="關閉搜尋紀錄">記錄<span class="rec-sw"></span></button></div></div>` +
