@@ -88,11 +88,6 @@
             <div id="stickyHeader" class="header-sticky-part">
                 <button id="btnAction" class="action-btn" onclick="handleAction()">查詢</button>
 
-                <div id="alertBar" class="alert-bar" hidden>
-                    <div class="alert-head"><span id="alertTitle"></span></div>
-                    <div id="alertBody" class="alert-body"></div>
-                </div>
-
                 <div id="rowTools" class="listhead">
                     <div>
                         <span id="statusMsg" class="status-left"></span><span id="updateTime" class="status-right"></span><span id="suspNote" class="status-right"></span>
@@ -105,6 +100,10 @@
 
         <div id="homeFavs" class="home-favs"></div>
         <div id="homeRecent" class="home-recent"></div>
+        <div id="alertBar" class="alert-bar" hidden>
+            <div class="alert-head"><span id="alertTitle"></span></div>
+            <div id="alertBody" class="alert-body"></div>
+        </div>
         <div id="cardList"></div>
     </div>
 
@@ -214,7 +213,13 @@
         </div>
     </div>
 
-    <script src="/stations.js"></script>
-    <script src="/app.js"></script>
+    <script>
+        // 網路斷斷續續、有檔案沒載到時按鈕都不會動：直接說清楚，讓人重新整理
+        function loadFailed() {
+            document.getElementById('homeFavs').innerHTML = '<div class="home-favs-empty">網頁沒有載入完整<button class="load-next" onclick="location.reload()">重新整理</button></div>';
+        }
+    </script>
+    <script src="/stations.js" onerror="loadFailed()"></script>
+    <script src="/app.js" onerror="loadFailed()"></script>
 </body>
 </html>

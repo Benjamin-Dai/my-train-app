@@ -3,6 +3,40 @@ const DEFAULT_STATIONS = {"基隆市": "基隆", "新北市": "板橋", "臺北�
 
 const CACHE_PREFIX="train_data_v2_";
 
+// 存在手機裡的設定和班次。瀏覽器封鎖網站資料、或空間滿了時，讀寫會丟例外讓整個網頁停擺：
+// 改記在記憶體，功能照常，只是關掉就沒了
+const memStore = {};
+const store = {
+    get(k) { if (k in memStore) return memStore[k]; try { return localStorage.getItem(k); } catch (e) { return null; } },
+    set(k, v) {
+        // 每條查過的路線都會存一份，用久了會塞滿：塞滿就從最舊的刪起
+        for (let i = 0; i < 20; i++) {
+            try { localStorage.setItem(k, v); delete memStore[k]; return; } catch (e) { if (!dropOldestRoute(k)) break; }
+        }
+        memStore[k] = String(v);
+    },
+    del(k) { delete memStore[k]; try { localStorage.removeItem(k); } catch (e) {} },
+    json(k) { try { return JSON.parse(store.get(k)); } catch (e) { return null; } },
+    list(k) { const v = store.json(k); return Array.isArray(v) ? v : []; }
+};
+function dropOldestRoute(except) {
+    let oldest = null, oldestT = Infinity;
+    try {
+        for (let j = 0; j < localStorage.length; j++) {
+            const k = localStorage.key(j);
+            if (!k.startsWith(CACHE_PREFIX) || k === except) continue;
+            const d = store.json(k), t = (d && d.timestamp) || 0;
+            if (t < oldestT) { oldestT = t; oldest = k; }
+        }
+        if (oldest) localStorage.removeItem(oldest);
+    } catch (e) { return false; }
+    return !!oldest;
+}
+
+// 日期、幾點一律用台灣時間算：人在國外時手機時區不同，「今天」「明天」才不會錯
+const twISO = ms => new Date(ms + 8 * 3600e3).toISOString();   // 這串裡的數字就是台灣時間
+const twDay = ms => twISO(ms).slice(0, 10);
+
 const LS_SKELETON_COUNT="tl_skeleton_count";
 
 const startRegion=document.getElementById('startRegion');const startStation=document.getElementById('startStation');
@@ -14,8 +48,7 @@ const resumePill = document.getElementById('resumePill');
 
 let retryTimer=null; let actionTicker=null; let isFetching=false;
 const LS_SEARCH_COUNT="tl_search_count";const LS_SEARCH_RESET="tl_search_reset_time";
-const LS_SEARCH_LOCK="tl_search_locked_until";const LS_REFRESH_LOCK="tl_refresh_locked_until";
-const LS_UI_LOCK = "tl_ui_button_locked_until"; 
+const LS_SEARCH_LOCK="tl_search_locked_until";
 
 const LS_IS_24H="tl_pref_is_24h"; 
 const LS_ROW_TAPPED="tl_row_tapped";
@@ -23,29 +56,25 @@ const LS_ROW_TAPPED="tl_row_tapped";
 const MAJOR_STATIONS = new Set(["基隆","七堵","南港","松山","臺北","板橋","樹林","桃園","中壢","新竹","竹南","苗栗","豐原","臺中","彰化","員林","二水","斗六","嘉義","新營","臺南","岡山","新左營","高雄","鳳山","屏東","潮州","枋寮","臺東","玉里","花蓮","宜蘭","羅東","瑞芳"]);
 
 const MAX_SEARCH_PER_MIN=3;
-let lastFetchedPair={start:"",end:""};
-let is24Hour = localStorage.getItem(LS_IS_24H) !== 'false';
+let is24Hour = store.get(LS_IS_24H) !== 'false';
 let isShowAll = false;
 let lastDiagnostics = { route_source: "--", route_quota: "--", delay_source: "--", delay_quota: "--" };
 let systemLogs=[]; let requestHistory=[];
 
-let isNextDayLoaded = false;
-let currentTrainData = null;
-let lastUpdateTime = 0; 
-let isResumeHintActive = false;
+// 畫面上這份班次，沒有就是 null：
+// { start, end 哪條路線, payload 內容, timestamp 什麼時候查的, full 有沒有含明天,
+//   saved 連不上時拿存檔出來顯示的原因（不是存檔就空的）, lockUntil 更新鈕冷卻到什麼時候 }
+let onScreen = null;
+const REUSE_MS = 60000;     // 一分鐘內查過的路線直接拿來用
+const COOL_MS = 30000;      // 查完 30 秒內不能按更新
+const FRESH_MS = 90000;     // 90 秒內按更新：已是最新資料，不用再問伺服器
+const STALE_MS = 180000;    // 超過 3 分鐘提醒更新
+let autoResumeTimer = null;
 
-// 自動喚醒計時器
-let autoResumeTimer = null; 
-
-
-try { localStorage.removeItem('tl_session_v2'); } catch(e) {}
-// 站名更正：侯硐 → 猴硐（舊的偏好設定和常用路線一起改）
-try {
-    ['pref_start_station','pref_end_station'].forEach(k => { if (localStorage.getItem(k) === '侯硐') localStorage.setItem(k, '猴硐'); });
-    const v = localStorage.getItem('tl_favorites'); if (v && v.includes('侯硐')) localStorage.setItem('tl_favorites', v.split('侯硐').join('猴硐'));
-} catch(e) {}
+// 站名更正：侯硐 → 猴硐（舊的收藏一起改）
+{ const v = store.get('tl_favorites'); if (v && v.includes('侯硐')) store.set('tl_favorites', v.split('侯硐').join('猴硐')); }
 // 不再記查詢紀錄、也不再自動帶上次的路線（每次打開都是首頁）
-try { ['tl_history','pref_start_region','pref_start_station','pref_end_region','pref_end_station'].forEach(k => localStorage.removeItem(k)); } catch(e) {}
+['tl_session_v2','tl_history','tl_refresh_locked_until','tl_ui_button_locked_until','pref_start_region','pref_start_station','pref_end_region','pref_end_station'].forEach(store.del);
 
 let deferredPrompt;
 const isIos = /iPhone|iPad|iPod/.test(navigator.userAgent) || (navigator.platform === 'MacIntel' && navigator.maxTouchPoints > 1);
@@ -58,12 +87,16 @@ window.addEventListener('beforeinstallprompt', (e) => { e.preventDefault(); defe
 const SHEET_NO_HISTORY = isIos && !isInStandaloneMode;
 // 打開彈出視窗並切到指定頁面
 // reopen：往下一頁滑回已關掉的視窗，紀錄已經在了，不要再加一筆
+let sheetTimer = null;      // 開、關的動畫共用：上一個視窗還在關就開下一個時，要取消「關完藏起來」
+let sheetClosing = false;   // 按了關閉、還在等瀏覽器退回上一筆：連點兩下不能多退一頁
 function openSheet(id, reopen) {
     const modal = document.getElementById('aboutModal');
     modal.style.display = 'flex';
     document.body.classList.add('noscroll');
     setBackgroundInert(true);
-    setTimeout(() => modal.classList.add('active'), 10);
+    sheetClosing = false;
+    clearTimeout(sheetTimer);
+    sheetTimer = setTimeout(() => modal.classList.add('active'), 10);
     // iOS Safari 的左右滑是同一串紀錄：存了紀錄，關掉後往左滑（下一頁）又會滑出這個視窗，所以 iOS 不存
     if (!reopen && !SHEET_NO_HISTORY) history.pushState({ modal: true, page: id, pick: pickerType, depth: histDepth() + 1 }, '', '');
     goToPage(id);
@@ -262,7 +295,7 @@ function startTicker() {
 
     // 2. 資料倒數計時器 (15s)
     dataInterval = setInterval(() => {
-        if (currentTrainData && !isFetching) renderCards(currentTrainData);
+        redraw();
     }, 15000);
     
     console.log("App Woke Up: Timers Started");
@@ -281,22 +314,24 @@ document.addEventListener("visibilitychange", () => {
     } else {
         startTicker(); // 頁面開啟 -> 恢復運作
         // 回來時順便立刻更新一次畫面，修正時間差
-        if(currentTrainData && !isFetching) renderCards(currentTrainData); 
+        redraw();
         // 資料超過 3 分鐘就再提示一次更新（就算之前按 × 關過）
-        if (!isHome() && routeIsCurrent() && lastUpdateTime && Date.now() - lastUpdateTime >= 180000 && !isFetching) showResumeHint();
+        if (isStale()) showResumeHint();
     }
 });
 
 // 斷線偵測
+let waitingOnline = false;  // 沒網路查不到：網路恢復後要自動查一次
 window.addEventListener('offline', () => {
-    statusMsg.innerText = currentTrainData ? "離線中，顯示的是最後一次的資料" : "網路已中斷";
-    statusMsg.className = "status-left warning";
+    if (retryTimer) { stopRetry(); waitingOnline = true; }
+    setStatus(routeIsCurrent() ? "離線中，顯示的是最後一次的資料" : "網路已中斷", "warning");
 });
 window.addEventListener('online', () => {
-    statusMsg.innerText = "網路已恢復"; statusMsg.className = "status-left";
-    // 剛才是顯示舊資料的話，自動更新一次
-    if ((showingSaved || offlineFailed) && startStation.value && endStation.value) setTimeout(() => doRefresh(true), 800);
-    else setTimeout(() => { if (statusMsg.innerText === "網路已恢復") statusMsg.innerText = ""; }, 2000);
+    // 剛才是顯示存檔、或查不到的話，自動更新一次（這 0.8 秒內換站或回首頁就算了）
+    const need = () => !isHome() && !isFetching && (waitingOnline || (routeIsCurrent() && !!onScreen.saved));
+    if (!need()) { flashStatus("網路已恢復"); return; }
+    setStatus("網路已恢復");
+    setTimeout(() => { if (need()) fetchData('retry'); }, 800);
 });
 
 // 讓沒有網路時也能打開網頁
@@ -304,28 +339,24 @@ if ('serviceWorker' in navigator) {
     window.addEventListener('load', () => { navigator.serviceWorker.register('/sw.js').catch(() => {}); });
 }
 
-// [修改] 喚醒提示邏輯 (改為 setTimeout 觸發)
-function showResumeHint() {
-    isResumeHintActive = true;
-    resumePill.style.display = 'flex';
+// 3 分鐘沒更新的提示
+function isStale() { return !isHome() && routeIsCurrent() && !onScreen.saved && !isFetching && Date.now() - onScreen.timestamp >= STALE_MS; }
+function armReminder() {
+    clearTimeout(autoResumeTimer);
+    autoResumeTimer = setTimeout(() => { if (isStale()) showResumeHint(); }, Math.max(0, onScreen.timestamp + STALE_MS - Date.now()) + 50);
 }
-
+function showResumeHint() { resumePill.style.display = 'flex'; }
 function closeResumePill(e) {
     if(e) e.stopPropagation();
-    isResumeHintActive = false;
     resumePill.style.display = 'none';
 }
 
-function getSearchCount(){return parseInt(localStorage.getItem(LS_SEARCH_COUNT)||"0");}
-function setSearchCount(v){localStorage.setItem(LS_SEARCH_COUNT,v);}
-function getSearchResetTime(){return parseInt(localStorage.getItem(LS_SEARCH_RESET)||"0");}
-function setSearchResetTime(v){localStorage.setItem(LS_SEARCH_RESET,v);}
-function getSearchLockedUntil(){return parseInt(localStorage.getItem(LS_SEARCH_LOCK)||"0");}
-function setSearchLockedUntil(v){localStorage.setItem(LS_SEARCH_LOCK,v);}
-function getRefreshLockedUntil(){return parseInt(localStorage.getItem(LS_REFRESH_LOCK)||"0");}
-function setRefreshLockedUntil(v){localStorage.setItem(LS_REFRESH_LOCK,v);}
-function getUiLockedUntil(){return parseInt(localStorage.getItem(LS_UI_LOCK)||"0");}
-function setUiLockedUntil(v){localStorage.setItem(LS_UI_LOCK,v);}
+function getSearchCount(){return parseInt(store.get(LS_SEARCH_COUNT)||"0");}
+function setSearchCount(v){store.set(LS_SEARCH_COUNT,v);}
+function getSearchResetTime(){return parseInt(store.get(LS_SEARCH_RESET)||"0");}
+function setSearchResetTime(v){store.set(LS_SEARCH_RESET,v);}
+function getSearchLockedUntil(){return parseInt(store.get(LS_SEARCH_LOCK)||"0");}
+function setSearchLockedUntil(v){store.set(LS_SEARCH_LOCK,v);}
 
 function updateToggleBtns() {
     document.getElementById('fmt24').classList.toggle('on', is24Hour);
@@ -334,8 +365,8 @@ function updateToggleBtns() {
 }
 
 function toggleTimeFormat() { setTimeFormat(!is24Hour); }
-function setTimeFormat(v) { if (v === is24Hour) return; is24Hour=v; localStorage.setItem(LS_IS_24H, is24Hour); updateToggleBtns(); renderUpdateText(); reRenderLocal(); scrollToFirstActive();}
-function toggleShowAll() { isShowAll=!isShowAll; updateToggleBtns(); reRenderLocal(); playListEnter(); scrollToFirstActive();}
+function setTimeFormat(v) { if (v === is24Hour) return; is24Hour=v; store.set(LS_IS_24H, is24Hour); updateToggleBtns(); renderUpdateText(); if (!isFetching && !retryTimer) resetStatus(); redraw(); scrollToFirstActive();}
+function toggleShowAll() { isShowAll=!isShowAll; updateToggleBtns(); redraw(); playListEnter(); scrollToFirstActive();}
 // 列表淡入只在查到新資料或展開／收起時播一次，每秒重畫時不要重播
 function playListEnter() {
     list.classList.remove('enter'); void list.offsetWidth; list.classList.add('enter');
@@ -398,6 +429,8 @@ window.addEventListener('scroll', () => {
 });
 
 function scrollToFirstActive() {
+    // 有公告時停在最上面讓人先看到，除非展開了已發車的班次
+    if (!isShowAll && !document.getElementById('alertBar').hidden) return;
     setTimeout(() => {
         const el = document.getElementById("firstActive");
         if (el) {
@@ -413,27 +446,14 @@ function init() {
     
     document.getElementById('rowTools').style.display = 'none';
 
-    // Cache 安全性檢查
-    try {
-        const regions=Object.keys(STATION_DATA); const rOpts=regions.map(r=>`<option value="${r}">${r}</option>`).join('');
-        startRegion.innerHTML=`<option value=""></option>`+rOpts; endRegion.innerHTML=`<option value=""></option>`+rOpts;
-        clearStations();
-        list.innerHTML='';
-        checkLocksOnLoad();
-    } catch(e) {
-        console.error("Cache corrupted, clearing...", e);
-        localStorage.clear();
-        window.location.reload();
-    }
+    const rOpts = `<option value=""></option>` + Object.keys(STATION_DATA).map(r => `<option value="${r}">${r}</option>`).join('');
+    startRegion.innerHTML = rOpts; endRegion.innerHTML = rOpts;
+    clearStations();
     
     // 重新整理時瀏覽器會留著原本那一筆紀錄：退回最底下那筆（首頁），不然首頁左右滑會滑出另一個一樣的首頁
     if (histDepth() > 0) history.go(-histDepth()); else history.replaceState({ depth: 0 }, '', '');
     updateStationDisplay();
     renderFavs();
-    updateActionButton();
-}
-
-function checkLocksOnLoad() {
     updateActionButton();
 }
 
@@ -513,6 +533,8 @@ function renderPickerStations() {
     } else {
         items = (STATION_DATA[pickerRegion] || []).map(s => [s, pickerRegion, false]);
     }
+    // 注音、倉頡還在選字：先留著原本的清單，不要一直閃「找不到」
+    if (items.length === 0 && composing) return;
     box.innerHTML = '';
     if (items.length === 0) { box.innerHTML = '<div class="picker-empty">找不到這個車站</div>'; return; }
     items.forEach(([s, r, showRegion]) => {
@@ -532,6 +554,9 @@ function renderPickerStations() {
         box.appendChild(b);
     });
 }
+let composing = false;
+document.getElementById('pickerSearch').addEventListener('compositionstart', () => { composing = true; });
+document.getElementById('pickerSearch').addEventListener('compositionend', () => { composing = false; renderPickerStations(); });
 function pickStation(station, region) {
     const other = pickerType === 'start' ? endStation.value : startStation.value;
     if (station === other) { showToast('起訖站不能相同'); return; }
@@ -556,166 +581,108 @@ function swapStations() {
 }
 
 function markAsChanged() {
-    if (isResumeHintActive) {
-        closeResumePill();
-    }
-
+    closeResumePill();
     if(!startStation.value||!endStation.value) return;
-    isNextDayLoaded = false;
-    // 換成別條路線：舊路線的自動重試、3 分鐘提示、網路恢復自動查都不該套到新路線（不自動查詢）
-    if (!routeIsCurrent()) stopAutoRefresh();
+    if (isFetching && fetchKey === getCacheKey()) return;     // 重選了同一站，正在查的就是這條
+    // 換成別條路線：還在查的、自動重試、3 分鐘提示、網路恢復自動查都不該套到新路線（不自動查詢）
+    stopAutoRefresh();
     // 首頁不套快取：不然 1 分鐘內再選同一條路線，按鈕會在首頁變成冷卻中的「更新」按不下去
-    if (isHome()) { updateActionButton(); return; }
-    
-    attemptLoadCache(false);
-    renderFavs();
+    if (!isHome()) { syncList(); renderFavs(); }
     updateActionButton();
 }
 function stopAutoRefresh() {
-    if (retryTimer) { clearInterval(retryTimer); retryTimer = null; statusMsg.innerText = ""; statusMsg.className = "status-left"; }
-    if (autoResumeTimer) { clearTimeout(autoResumeTimer); autoResumeTimer = null; }
-    showingSaved = false; offlineFailed = false;
+    cancelFetch(); stopRetry(); retryCount = 0;
+    clearTimeout(autoResumeTimer);
+    waitingOnline = false;
 }
 function getCacheKey(){return `${CACHE_PREFIX}${startStation.value}_${endStation.value}`;}
 
-function reRenderLocal() {
-    if (currentTrainData) {
-        renderCards(currentTrainData);
-        return;
-    }
-    const baseKey = getCacheKey();
-    const fullKey = baseKey + "_full";
-    const cFull = localStorage.getItem(fullKey);
-    const c = localStorage.getItem(baseKey);
-
-    if(cFull) {
-        const d = JSON.parse(cFull);
-        if(Date.now()-d.timestamp < 60000) { renderCards(d.payload); isNextDayLoaded=true; return; }
-    }
-    if(c) renderCards(JSON.parse(c).payload); 
+// ---------- 畫面上的班次 ----------
+function routeIsCurrent() { return !!onScreen && startStation.value === onScreen.start && endStation.value === onScreen.end; }
+// 隔天再看的話，當初載入的「明天」就是今天，要重新算
+function hasTomorrow() { return routeIsCurrent() && onScreen.full && twDay(onScreen.timestamp) === twDay(Date.now()); }
+// 把一份班次放上畫面：剛查到的、一分鐘內查過的、連不上時的存檔都走這裡
+function showOnScreen(d, saved = '') {
+    onScreen = { ...d, start: startStation.value, end: endStation.value, saved, lockUntil: saved ? 0 : d.lockUntil || d.timestamp + COOL_MS };
+    renderCards(d.payload);
+    list.style.opacity = "1";
+    // TDX 今天的時刻表空掉時，後端改用定期時刻表（臨時加開或調整不會出現）
+    const general = d.payload.stats && d.payload.stats.general;
+    setUpdateText(d.payload.update_time || twISO(d.timestamp).slice(11), (general ? ' · 暫用定期時刻表' : '') + (d.payload.delay_failed ? ' · 誤點資料暫缺' : ''), dayPrefix(d.timestamp));
+    resetStatus();
+    if (saved) return;
+    armReminder();
+    if (d.payload.delay_failed) scheduleRetry("誤點資料失敗"); else retryCount = 0;
 }
-
-function attemptLoadCache(isInit) {
-    if(!startStation.value||!endStation.value) return;
-    
-    const baseKey = getCacheKey();
-    const fullKey = baseKey + "_full";
-    const cFull = localStorage.getItem(fullKey);
-    const c = localStorage.getItem(baseKey);
-    let hitData = null;
-
-    if (cFull) {
-        const d = JSON.parse(cFull);
-        if (Date.now() - d.timestamp < 60000) { hitData = d; isNextDayLoaded = true; }
-    }
-    if (!hitData && c) {
-        const d = JSON.parse(c);
-        if (Date.now() - d.timestamp < 60000) { hitData = d; }
-    }
-
-    if(hitData) {
-        if(hitData.payload.diagnostics) parseDiagnostics(hitData.payload.diagnostics, false); 
-        renderCards(hitData.payload); 
-        setUpdateText(hitData.payload.update_time, (hitData.payload.stats && hitData.payload.stats.general) ? ' · 暫用定期時刻表' : '');
-        statusMsg.innerText=""; statusMsg.className="status-left"; 
-        list.style.opacity="1"; 
-        lastFetchedPair={start:startStation.value,end:endStation.value}; 
-        scrollToFirstActive(); 
-    } else {
-        if(isInit || !currentTrainData) {
-            if (!currentTrainData) list.innerHTML='';
-            if (isInit && navigator.onLine === false) showSavedRoute('離線中');
-        } else {
-            list.style.opacity="0.4"; statusMsg.innerText="已換站，按查詢看新的班次"; statusMsg.className="status-left warning";
-            document.getElementById('rowTools').style.display = 'flex';
-        }
-    }
-    updateActionButton();
+// 時間會走：每 15 秒重畫，班次才會從「快開了」變成「已發車」
+function redraw() { if (onScreen && !isFetching) renderCards(onScreen.payload); }
+// 換站後畫面放什麼：換回同一條就恢復；一分鐘內查過的直接用；都不是就把舊班次變暗，等使用者按查詢
+function syncList() {
+    const d = getSavedRoute();
+    if (routeIsCurrent()) showOnScreen(onScreen, onScreen.saved);
+    else if (d && Math.abs(Date.now() - d.timestamp) < REUSE_MS) {
+        parseDiagnostics(d.payload.diagnostics, false);
+        showOnScreen(d); scrollToFirstActive();
+    } else if (onScreen) {
+        renderCards(onScreen.payload);
+        document.getElementById('rowTools').style.display = 'flex';
+        list.style.opacity = "0.4"; resetStatus();
+    } else { setList(''); resetStatus(); }
 }
-
-// 每條查過的路線都會存一份，用久了會把 localStorage 塞滿：塞滿就從最舊的刪起
-function saveRouteCache(key, val) {
-    for (let i = 0; i < 20; i++) {
-        try { localStorage.setItem(key, val); return; } catch (e) {}
-        let oldest = null, oldestT = Infinity;
-        for (let j = 0; j < localStorage.length; j++) {
-            const k = localStorage.key(j);
-            if (!k || !k.startsWith(CACHE_PREFIX) || k === key) continue;
-            let t = 0; try { t = JSON.parse(localStorage.getItem(k)).timestamp || 0; } catch (e) {}
-            if (t < oldestT) { oldestT = t; oldest = k; }
-        }
-        if (!oldest) return;
-        localStorage.removeItem(oldest);
-    }
-}
-// 沒網路或連不上時，拿這條路線最後一次存下來的結果（不管多舊）
+// 不是今天查的，時間前面加日期
+function dayPrefix(ms) { return twDay(ms) === twDay(Date.now()) ? '' : `${+twISO(ms).slice(5, 7)}/${+twISO(ms).slice(8, 10)} `; }
+// 這條路線最後一次存下來的結果（不管多舊）；載入過明天的另外存在 _full
 function getSavedRoute() {
-    const base = getCacheKey();
     let best = null;
-    [base + "_full", base].forEach(k => {
-        try {
-            const d = JSON.parse(localStorage.getItem(k) || 'null');
-            if (d && d.payload && (!best || d.timestamp > best.timestamp)) best = d;
-        } catch (e) {}
+    ['_full', ''].forEach(sfx => {
+        const d = store.json(getCacheKey() + sfx);
+        if (d && d.payload && (!best || d.timestamp > best.timestamp)) best = { timestamp: d.timestamp, payload: d.payload, full: !!sfx };
     });
     return best;
 }
-// 存檔時間：不是今天的話前面加日期
-function savedTime(d) {
-    const t = new Date(d.timestamp);
-    const sameDay = t.toDateString() === new Date().toDateString();
-    const hm = `${String(t.getHours()).padStart(2,'0')}:${String(t.getMinutes()).padStart(2,'0')}`;
-    return { hm, day: sameDay ? '' : `${t.getMonth()+1}/${t.getDate()} ` };
+
+// ---------- 狀態列 ----------
+function setStatus(text, cls) { statusMsg.innerText = text; statusMsg.className = 'status-left' + (cls ? ' ' + cls : ''); }
+// 沒有特別的事時狀態列該寫什麼，由畫面上的班次決定
+function resetStatus() {
+    if (onScreen && !routeIsCurrent()) setStatus("已換站，按查詢看新的班次", "warning");
+    else if (onScreen && onScreen.saved) setStatus(`${onScreen.saved}，顯示 ${updateInfo.day}${formatTimeText(updateInfo.time)} 的資料`, "warning");
+    else setStatus('');
 }
-let showingSaved = false;
-let offlineFailed = false;  // 離線時查詢失敗、又沒有存檔：網路恢復後要自動查一次
-function showSavedRoute(reason) {
-    const d = getSavedRoute();
-    if (!d) return false;
-    renderCards(d.payload);
-    list.style.opacity = "1";
-    const st = savedTime(d); setUpdateText(st.hm, '', st.day);
-    showingSaved = true;
-    lastFetchedPair = { start: startStation.value, end: endStation.value };
-    statusMsg.innerText = `${reason}，顯示 ${st.day}${formatTimeText(st.hm)} 的資料`;
-    statusMsg.className = "status-left warning";
-    return true;
+// 短暫提示 2 秒；中間被別的訊息蓋掉就不要動它
+function flashStatus(text) {
+    setStatus(text);
+    setTimeout(() => { if (statusMsg.innerText === text) resetStatus(); }, 2000);
 }
+
 // ---------- 查詢／更新共用的按鈕 ----------
-function routeIsCurrent() {
-    return !!startStation.value && startStation.value === lastFetchedPair.start && endStation.value === lastFetchedPair.end;
-}
 const ICON_REFRESH = '<svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M13.5 8A5.5 5.5 0 1 1 11.9 4.1M13.5 2.5v3h-3"/></svg>';
+const LIMIT_TEXT = "查詢太頻繁，請稍等";
 function updateActionButton() {
-    const now = Date.now();
-    const sL = getSearchLockedUntil(); const uL = getUiLockedUntil();
-    // UI 冷卻 30 秒結束後還在 90 秒更新鎖內，按更新只重畫本機資料（顯示「已是最新資料」），不打 API
-    if (uL && uL <= now) { setUiLockedUntil(0); }
-    if (sL && sL <= now) {
-        setSearchLockedUntil(0);
+    const now = Date.now(), secs = t => Math.ceil((t - now) / 1000);
+    const limit = getSearchLockedUntil(), cool = routeIsCurrent() ? onScreen.lockUntil : 0;
+    if (limit && limit <= now) {
         // 查詢次數鎖解除：把「查詢太頻繁」的提示換回原本的狀態
-        if (statusMsg.innerText === "查詢太頻繁，請稍等") {
-            if (!routeIsCurrent() && currentTrainData) { statusMsg.innerText = "已換站，按查詢看新的班次"; statusMsg.className = "status-left warning"; }
-            else { statusMsg.innerText = ""; statusMsg.className = "status-left"; }
-        }
+        setSearchLockedUntil(0);
+        if (statusMsg.innerText === LIMIT_TEXT) resetStatus();
+        if (!onScreen && listHTML.includes('查詢太頻繁')) setList('');
     }
 
     let html = '查詢', disabled = false;
-    const secs = t => Math.ceil((t - now) / 1000);
     if (isFetching) {
         html = '載入中'; disabled = true;
     } else if (!startStation.value || !endStation.value) {
         disabled = true;
     } else if (routeIsCurrent()) {
         html = ICON_REFRESH + '更新';
-        if (uL > now) { html += ` <span class="cd">${secs(uL)}</span>`; disabled = true; }
-    } else if (sL > now) {
-        html = `查詢次數已滿 <span class="cd">${secs(sL)}</span>`; disabled = true;
+        if (cool > now) { html += ` <span class="cd">${secs(cool)}</span>`; disabled = true; }
+    } else if (limit > now) {
+        html = `查詢次數已滿 <span class="cd">${secs(limit)}</span>`; disabled = true;
     }
     btnAction.innerHTML = html;
     btnAction.disabled = disabled;
 
-    const needTick = (uL > now) || (sL > now);
+    const needTick = cool > now || limit > now;
     if (needTick && !actionTicker) actionTicker = setInterval(updateActionButton, 1000);
     if (!needTick && actionTicker) { clearInterval(actionTicker); actionTicker = null; }
 }
@@ -726,58 +693,48 @@ function handleAction() {
 }
 
 function doSearch() {
-    const sS=startStation.value; const eS=endStation.value;
-    if(!sS||!eS) { showToast("請先選擇起訖站"); return; }
-    if(sS===eS) { showToast("起訖站不能相同"); return; }
-    markAsChanged();
-    if(sS===lastFetchedPair.start&&eS===lastFetchedPair.end) { doRefresh(); return; }
-    const now=Date.now(); let cnt=getSearchCount(); let rst=getSearchResetTime();
-    if(now-rst>60000) { cnt=0; setSearchCount(0); rst=now; setSearchResetTime(now); }
-    if(cnt===0) { rst=now; setSearchResetTime(now); }
-    if(cnt>=MAX_SEARCH_PER_MIN) {
-        const w=Math.ceil((60000-(now-rst))/1000); const safeW=w>0?w:60;
-        setSearchLockedUntil(now+safeW*1000); lockSearchButton(safeW); logSystem("Limit: Search Limit"); return;
+    const s = startStation.value, e = endStation.value;
+    if (!s || !e) { showToast("請先選擇起訖站"); return; }
+    if (s === e) { showToast("起訖站不能相同"); return; }
+    markAsChanged();                                   // 一分鐘內查過的會直接放上來
+    if (routeIsCurrent()) { doRefresh(); return; }
+    const now = Date.now(); let cnt = getSearchCount(), since = getSearchResetTime();
+    if (!cnt || now - since > 60000 || since > now) { cnt = 0; since = now; setSearchResetTime(now); }
+    if (cnt >= MAX_SEARCH_PER_MIN) {
+        setSearchLockedUntil(since + 60000); logSystem("Limit: Search Limit");
+        if (onScreen) setStatus(LIMIT_TEXT, "alert"); else showMessage('查詢太頻繁', `一分鐘最多查 ${MAX_SEARCH_PER_MIN} 次，倒數完再按查詢`);
+        updateActionButton(); return;
     }
-    cnt++; setSearchCount(cnt); 
-    addRecent(sS, eS);
-    const spaces = "            "; 
-    logSystem(`Action: Search(${cnt}/${MAX_SEARCH_PER_MIN})\n${spaces}${sS} -> ${eS}`); 
+    setSearchCount(++cnt);
+    addRecent(s, e);
+    logSystem(`Action: Search(${cnt}/${MAX_SEARCH_PER_MIN})\n            ${s} -> ${e}`);
     fetchData("search");
 }
-function doRefresh(skip=false) {
+function doRefresh() {
     const now = Date.now();
-    
-    if (isResumeHintActive) {
-        closeResumePill();
-    }
-
-    if(!skip) {
-        const uL = getUiLockedUntil();
-        if(uL > now) return; 
-    }
-    const rL = getRefreshLockedUntil();
-    
-    if(rL > now && !skip) {
+    closeResumePill();
+    if (routeIsCurrent() && onScreen.lockUntil > now) return;
+    if (isFresh()) {
         logSystem("Action: Soft Refresh (Cache)");
-        
-        reRenderLocal(); 
-        statusMsg.innerText = "已是最新資料";
-        statusMsg.className = "status-left";
-        setTimeout(() => statusMsg.innerText="", 2000);
-        setUiLockedUntil(now + 30000); 
-        lockRefreshButton(30);
-        return; 
+        redraw(); flashStatus("已是最新資料");
+        onScreen.lockUntil = Math.min(now + COOL_MS, onScreen.timestamp + FRESH_MS);
+        updateActionButton();
+        return;
     }
-    const spaces = "            "; 
-    logSystem(`Action: Refresh\n${spaces}${startStation.value} -> ${endStation.value}`); 
+    logSystem(`Action: Refresh\n            ${startStation.value} -> ${endStation.value}`);
     fetchData("refresh");
+}
+// 畫面上就是這條路線剛查到的，而且沒有缺東西
+function isFresh() {
+    return routeIsCurrent() && !onScreen.saved && !onScreen.payload.delay_failed && !(onScreen.payload.stats || {}).route_empty
+        && Math.abs(Date.now() - onScreen.timestamp) < FRESH_MS;
 }
 
 function handleLoadNextDay() {
     logSystem("Action: Load Next Day");
     const btn = document.getElementById('btnLoadNext');
-    if(btn) { btn.disabled=true; btn.innerText = "載入中…"; }
-    fetchData("load_next_day");
+    if(btn) { btn.disabled=true; btn.innerText = "載入中…"; listHTML = null; }
+    fetchData("load_next_day", true);
 }
 
 async function uploadReportInternal(desc) {
@@ -836,127 +793,101 @@ function parseDiagnostics(diag, isCdn) {
 }
 
 function getSkeletonHTML() {
-    const lastCount = parseInt(localStorage.getItem(LS_SKELETON_COUNT) || "3");
+    const lastCount = parseInt(store.get(LS_SKELETON_COUNT) || "3");
     const count = Math.min(Math.max(lastCount, 3), 8);
     let html = '';
     for(let i=0; i<count; i++) html += `<div class="skeleton-row"><div class="sk-line sk-main"></div><div class="sk-line sk-sub"></div></div>`;
     return html;
 }
 
-let fetchSeq = 0;
-async function fetchData(mode) {
-    const seq = ++fetchSeq;
-    isFetching = true; updateActionButton();
-    showTimetable();
-    
-    if(mode !== "load_next_day") {
-        list.innerHTML = getSkeletonHTML(); 
-        list.style.opacity="1"; 
-    }
-    statusMsg.innerText="載入中..."; 
-    if(retryTimer){clearTimeout(retryTimer);retryTimer=null;}
+// 列表內容沒變就不重畫：每 15 秒整個換掉的話，鍵盤和螢幕閱讀器停在哪一班會不見
+let listHTML = '';
+function setList(html) {
+    if (html === listHTML) return;
+    const at = document.activeElement, href = list.contains(at) && at.getAttribute('href');
+    list.innerHTML = listHTML = html;
+    if (href) { const same = [...list.querySelectorAll('a.row')].find(a => a.getAttribute('href') === href); if (same) same.focus({ preventScroll: true }); }
+}
+// 沒有班次可以顯示時，在列表的位置寫清楚怎麼了
+function showMessage(title, note) {
+    onScreen = null; setUpdateText('');
+    document.getElementById('rowTools').style.display = 'none';
+    list.style.opacity = "1";
+    setList(`<div class="message">${title}<small id="msgNote"></small></div>`);
+    setNote(note);
+}
+function setNote(text) { const el = document.getElementById('msgNote'); if (el) el.innerText = text; }
 
-    const s=startStation.value; const e=endStation.value; 
-    
-    const needNextDay = (mode === "load_next_day" || isNextDayLoaded) ? 1 : 0;
-    const cacheKeySuffix = needNextDay ? "_full" : ""; 
-    const cacheKey = getCacheKey() + cacheKeySuffix; 
-    
-    const now = Date.now();
-    const rpmVal = requestHistory.filter(t => now - t < 60000).length;
+const API_TIMEOUT = 15000;      // 超過 15 秒就當連不上，不要一直「載入中」
+// 問伺服器一次。失敗時回傳 fail：offline 沒網路、net 連不上或太慢、limit 查太多次、busy TDX 忙、server 其他
+async function askServer(url, signal) {
+    let res;
+    try {
+        res = await fetch(url, { signal });
+        const json = await res.json();
+        if (!json.error) return { json, age: parseInt(res.headers.get('Age')) || 0 };
+        return { fail: { 'Too Many Requests': 'limit', 'TDX Busy': 'busy' }[json.error] || 'server', msg: json.error, wait: parseInt(res.headers.get('Retry-After')) || 60 };
+    } catch (e) {
+        return { fail: navigator.onLine === false ? 'offline' : e instanceof SyntaxError ? 'server' : 'net', msg: e.message };
+    }
+}
+
+let fetchSeq = 0, fetchCtl = null, fetchKey = '';
+// 還在查的作廢：換站、回首頁後才回來的結果不能畫上去
+function cancelFetch() {
+    fetchSeq++; isFetching = false;
+    if (fetchCtl) { fetchCtl.abort(); fetchCtl = null; }
+}
+// mode：search 查詢、refresh 更新、load_next_day 載入明天、retry 自動重試（在背景做，不清掉畫面、不捲動）
+async function fetchData(mode, nextDay = hasTomorrow()) {
+    if (isHome()) return;
+    cancelFetch(); stopRetry();
+    if (mode !== 'retry') retryCount = 0;
+    const seq = fetchSeq, ctl = fetchCtl = new AbortController(), key = fetchKey = getCacheKey();
+    const s = startStation.value, e = endStation.value, hadList = routeIsCurrent();
+    isFetching = true; updateActionButton();
+    if (mode === 'search' || mode === 'refresh') { setList(getSkeletonHTML()); list.style.opacity = "1"; }
+    setStatus("載入中..."); setNote("載入中...");
 
     recordRequest();
+    const timer = setTimeout(() => ctl.abort(), API_TIMEOUT);
+    const r = await askServer(`/api/index?start=${encodeURIComponent(s)}&end=${encodeURIComponent(e)}&next_day=${nextDay ? 1 : 0}&mode=${mode}`, ctl.signal);
+    clearTimeout(timer);
+    if (seq !== fetchSeq) return;
+    isFetching = false; waitingOnline = false;
     try {
-        const url = `/api/index?start=${encodeURIComponent(s)}&end=${encodeURIComponent(e)}&next_day=${needNextDay}&mode=${mode}`;
-
-        const res=await fetch(url);
-        const age = res.headers.get('Age');
-        const isVercelCache = age && parseInt(age) > 0;
-        const json=await res.json();
-        if (seq !== fetchSeq) return;
-        if(json.error) throw new Error(json.error);
-
-        lastFetchedPair={start:s,end:e};
-        showingSaved = false; offlineFailed = false;
-        
-        if (needNextDay) isNextDayLoaded = true;
-
-        const { rInfo, dInfo } = parseDiagnostics(json.diagnostics, isVercelCache);
-        
-        saveRouteCache(cacheKey, JSON.stringify({timestamp:Date.now(),payload:json}));
-        renderCards(json); playListEnter();
-
+        if (r.fail) { showFailure(r, mode, nextDay); return; }
+        const { rInfo, dInfo } = parseDiagnostics(r.json.diagnostics, r.age > 0);
         logSystem(`${rInfo.source}${rInfo.quota !== "--" ? `(剩:${rInfo.quota})` : ""} / ${dInfo.source}${dInfo.quota !== "--" ? `(剩:${dInfo.quota})` : ""}`);
-
-        // TDX 今天的時刻表空掉時，後端改用定期時刻表（臨時加開或調整不會出現）
-        const genNote = (json.stats && json.stats.general) ? ' · 暫用定期時刻表' : '';
-        if(json.delay_failed) {
-            scheduleRetry("誤點資料失敗", "status-left warning");
-            setUpdateText(json.update_time, genNote + ' · 誤點資料暫缺');
-        } else {
-            setUpdateText(json.update_time, genNote);
-            statusMsg.innerText = ""; statusMsg.className = "status-left";
-        }
-        
-        if(mode==="search"){ 
-            setRefreshLockedUntil(now+90000); 
-            setUiLockedUntil(now+30000);
-            lockRefreshButton(30);            
-        }
-        if(mode==="refresh"){ 
-            setRefreshLockedUntil(now+90000); 
-            setUiLockedUntil(now+30000);
-            lockRefreshButton(30);            
-        }
-        
-        if (mode === "load_next_day") {
-            const divider = document.getElementById('tomorrow-divider');
-            if (divider) {
-                divider.scrollIntoView({ behavior: 'smooth', block: 'start' });
-                setTimeout(() => window.scrollBy({ top: -60, behavior: 'smooth' }), 500);
-            }
-        } else {
-            scrollToFirstActive(); 
-        }
-
-        lastUpdateTime = Date.now(); 
-
-        // [新增] 3分鐘自動提示邏輯 (無論是否離開)
-        if(autoResumeTimer) clearTimeout(autoResumeTimer);
-        autoResumeTimer = setTimeout(() => {
-             showResumeHint();
-        }, 180000); // 3分鐘
-
-    } catch(err) {
-        if (seq !== fetchSeq) return;
-        console.error(err); logSystem("API Error: " + err.message);
-        const offline = navigator.onLine === false || err instanceof TypeError;
-        // 沒有存檔可顯示時，清掉舊路線的資料，不然 15 秒重畫會把上一條路線的班次畫回來
-        const showMessage = html => { currentTrainData = null; showingSaved = false; setUpdateText(''); document.getElementById('rowTools').style.display = 'none'; list.style.opacity = "1"; list.innerHTML = html; };
-        if (err.message === 'Too Many Requests') {
-            // 後端次數限制：不自動重試，等使用者自己再按
-            statusMsg.innerText = "查詢太頻繁，請稍等一分鐘"; statusMsg.className = "status-left alert";
-            if (!showSavedRoute('查詢太頻繁')) showMessage(`<div class="message">查詢太頻繁<small>請稍等一分鐘再試</small></div>`);
-        } else if (err.message === 'TDX Busy') {
-            // 資料來源（TDX）同時太多人查：30 秒後自動重試
-            const hadSaved = showSavedRoute('查詢的人太多');
-            scheduleRetry(hadSaved ? statusMsg.innerText : "查詢的人太多", hadSaved ? "status-left warning" : "status-left alert");
-            if (!hadSaved) showMessage(`<div class="message">查詢的人太多<small>30 秒後會自動重試</small></div>`);
-        } else if (offline) {
-            // 沒有網路：顯示上次的結果，網路恢復時自動更新一次
-            offlineFailed = true;
-            if (!showSavedRoute('離線中')) {
-                showMessage(`<div class="message">目前沒有網路<small>網路恢復後會自動更新</small></div>`);
-                statusMsg.innerText = "離線中"; statusMsg.className = "status-left warning";
-            }
-        } else {
-            const hadSaved = showSavedRoute('連線失敗');
-            scheduleRetry(hadSaved ? statusMsg.innerText : "連線錯誤", hadSaved ? "status-left warning" : "status-left alert");
-            if (!hadSaved) showMessage(`<div class="message">連線失敗<small>30 秒後會自動重試</small></div>`);
-        }
-    } finally {
-        if (seq === fetchSeq) { isFetching = false; updateActionButton(); }
-    }
+        const d = { timestamp: Date.now() - r.age * 1000, payload: r.json, full: nextDay };
+        store.set(key + (nextDay ? '_full' : ''), JSON.stringify(d));
+        showOnScreen(d);
+        if (mode === 'retry' && hadList) return;
+        playListEnter();
+        const divider = mode === 'load_next_day' && document.getElementById('tomorrow-divider');
+        if (divider) {
+            divider.scrollIntoView({ behavior: 'smooth', block: 'start' });
+            setTimeout(() => window.scrollBy({ top: -60, behavior: 'smooth' }), 500);
+        } else if (mode !== 'load_next_day') scrollToFirstActive();
+    } catch (err) {
+        // 程式自己出錯，不要說成連線問題；錯誤會跟著「回報」一起送出
+        console.error(err); logSystem("Render Error: " + err.message);
+        showMessage('班次顯示不出來', '請用選單的「回報」告訴我');
+    } finally { updateActionButton(); }
+}
+// 查詢失敗：有這條路線的存檔就先顯示存檔，沒有就寫清楚怎麼了
+function showFailure({ fail, msg, wait }, mode, nextDay) {
+    logSystem(`API Error: ${fail} ${msg}`);
+    // 根本沒連到伺服器，不算一次查詢
+    if (mode === 'search' && (fail === 'offline' || fail === 'net')) setSearchCount(Math.max(0, getSearchCount() - 1));
+    const reason = { offline: '離線中', limit: '查詢太頻繁', busy: '查詢的人太多' }[fail] || '連線失敗';
+    const d = getSavedRoute();
+    if (d) showOnScreen(d, reason);
+    else if (fail === 'offline') showMessage('目前沒有網路', '網路恢復後會自動更新');
+    else showMessage(reason, fail === 'limit' ? `請 ${wait} 秒後再試` : '稍後會自動重試');
+    // 沒網路：恢復時自動更新一次。次數限制：不自動重試，等使用者自己再按
+    if (fail === 'offline') waitingOnline = true;
+    else if (fail !== 'limit') scheduleRetry(reason, nextDay, fail === 'net' && !retryCount ? 5 : 0);
 }
 
 // 存原始時間，切 12／24 小時制時重畫
@@ -964,48 +895,42 @@ let updateInfo = null;
 function setUpdateText(time, note, day){updateInfo=time?{time:String(time).slice(0,5),note:note||'',day:day||''}:null;renderUpdateText();}
 function renderUpdateText(){updateTimeDiv.innerText=updateInfo?`${updateInfo.day}${formatTimeText(updateInfo.time)} 更新${updateInfo.note}`:'';}
 
-function scheduleRetry(msg="誤點資訊無法取得", cls="status-left warning") {
-    let c=30; 
-    if(retryTimer) clearInterval(retryTimer);
-    statusMsg.className = cls; statusMsg.innerText = `${msg} (30s)`;
-    retryTimer=setInterval(()=>{
-        c--; statusMsg.innerText=`${msg} (${c}s)`;
-        if(c<=0){ clearInterval(retryTimer); retryTimer=null; doRefresh(true); }
-    },1000);
+// 自動重試：越等越久，試完就停，等使用者自己按。切到別的 App 或鎖螢幕時不查，回來再繼續
+const RETRY_WAITS = [30, 30, 60, 120, 300];
+let retryCount = 0;
+function stopRetry() { clearInterval(retryTimer); retryTimer = null; }
+// first：第一次等幾秒。行動網路常常只斷一下（進月台、切回 App），連不上時 5 秒後就先試一次
+function scheduleRetry(text, nextDay, first) {
+    stopRetry();
+    if (retryCount >= RETRY_WAITS.length) { setNote("再按一次查詢試試"); return; }
+    const at = Date.now() + (first || RETRY_WAITS[retryCount]) * 1000;
+    retryCount++;
+    const tick = () => {
+        if (document.hidden) return;
+        const left = Math.ceil((at - Date.now()) / 1000);
+        if (left <= 0) { fetchData('retry', nextDay); return; }
+        if (onScreen && onScreen.saved) resetStatus(); else setStatus(text, "warning");
+        statusMsg.innerText += ` (${left}s)`; setNote(`${left} 秒後會自動重試`);
+    };
+    retryTimer = setInterval(tick, 1000); tick();
 }
 
-function lockSearchButton(s) {
-    statusMsg.innerText = "查詢太頻繁，請稍等"; statusMsg.className = "status-left alert";
-    updateActionButton();
-}
-
-function lockRefreshButton(s) {
-    updateActionButton();
-}
-
-function getStrictDateStr(ts) {
-    const d = new Date(ts * 1000);
-    return `${d.getFullYear()}-${String(d.getMonth()+1).padStart(2,'0')}-${String(d.getDate()).padStart(2,'0')}`;
-}
 
 function renderCards(data) {
-    currentTrainData = data; 
-    if(data.trains) localStorage.setItem(LS_SKELETON_COUNT, data.trains.length);
+    if(data.trains) store.set(LS_SKELETON_COUNT, data.trains.length);
 
     const elTools = document.getElementById('rowTools');
     const btnAll = document.getElementById('btnShowAll');
     const trains = data.trains || [];
-    const originalCount = (data.stats && data.stats.original_count) ? data.stats.original_count : 0;
-    elTools.style.display = (trains.length > 0 || originalCount > 0) ? 'flex' : 'none';
+    elTools.style.display = trains.length > 0 ? 'flex' : 'none';
     // 不在這裡設 opacity：15 秒重畫也會跑這裡，換站後變暗的舊班次會被點亮
     renderAlerts(data.alerts || []);
     const susp = (data.stats && data.stats.suspended) || 0;
     document.getElementById('suspNote').innerText = susp > 0 ? `　·　${susp} 班停駛未顯示` : '';
 
     const nowSec = Math.floor(Date.now() / 1000);
-    const now = new Date();
-    const todayStr = `${now.getFullYear()}-${String(now.getMonth()+1).padStart(2,'0')}-${String(now.getDate()).padStart(2,'0')}`;
-    const isLateNight = now.getHours() >= 22;
+    const todayStr = twDay(Date.now());
+    const isLateNight = +twISO(Date.now()).slice(11, 13) >= 22;
     const delayOk = !data.delay_failed;
 
     // 已發車超過 10 分鐘的班次預設收起來
@@ -1019,17 +944,18 @@ function renderCards(data) {
         btnAll.style.display = 'none';
     }
 
-    const loadNextBtn = (isLateNight && !isNextDayLoaded)
-        ? `<button id="btnLoadNext" class="load-next" onclick="handleLoadNextDay()">載入明天的班次</button>` : '';
+    // 過了午夜還開著、或離線存檔：這份是哪一天查的
+    const day = dayPrefix(onScreen.timestamp).trim();
+    // 很晚了、或今天的車都開完了，就可以載入明天
+    const canLoadNext = !day && routeIsCurrent() && !hasTomorrow() && (isLateNight || !trains.some(t => t.sort_key >= nowSec));
+    const loadNextBtn = canLoadNext ? `<button id="btnLoadNext" class="load-next" onclick="handleLoadNextDay()">載入明天的班次</button>` : '';
 
     if (trains.length === 0) {
-        list.innerHTML = originalCount > 0
-            ? `<div class="message">今天的班次都已經開走了<small>今日共 ${originalCount} 班</small></div>${loadNextBtn}`
-            : susp > 0
-                ? `<div class="message">今天的班次都停駛了<small>${susp} 班停駛</small></div>`
-                : (data.stats && data.stats.route_empty)
-                    ? `<div class="message">查不到直達車<small>可能是資料暫缺，稍後再更新</small></div>`
-                    : `<div class="message">這兩站之間沒有直達車</div>`;
+        setList(susp > 0
+            ? `<div class="message">今天的班次都停駛了<small>${susp} 班停駛</small></div>${loadNextBtn}`
+            : (data.stats && data.stats.route_empty)
+                ? `<div class="message">查不到直達車<small>可能是資料暫缺，稍後再更新</small></div>`
+                : `<div class="message">這兩站之間沒有直達車</div>`);
         return;
     }
 
@@ -1042,13 +968,13 @@ function renderCards(data) {
         const isArriving = !isDeparted && diffMin <= 10;
         if (!isShowAll && diffMin < -10) return;
 
-        const isTomorrow = getStrictDateStr(t.sort_key) > todayStr;
+        const isTomorrow = twDay(t.sort_key * 1000) > todayStr;
         if (isTomorrow && !shownDivider) {
             html += `<div id="tomorrow-divider" class="day-divider">明天</div>`;
             shownDivider = true;
         }
 
-        const isLate = !isTomorrow && delayOk && t.delay > 0;
+        const isLate = delayOk && t.delay > 0;
         if (isArriving) anyArriving = true;
         let activeId = '';
         if (!isDeparted && !foundFirstActive) {
@@ -1080,18 +1006,23 @@ function renderCards(data) {
         shown++;
     });
 
-    if (shown === 0) html = `<div class="message">目前沒有要發車的班次</div>`;
+    const askUpdate = day && !onScreen.saved;
+    if (shown === 0) html = `<div class="message">${day ? day + ' ' : '今天'}的班次都已經開走了${askUpdate ? '<small>按更新看今天的班次</small>' : ''}</div>`;
 
     const tips = [];
     if (anyArriving) tips.push('<span class="led inline"><span class="led-dot top"></span><span class="led-dot bottom"></span></span>10 分鐘內發車');
+    if (shown > 0 && askUpdate) tips.push(`這是 ${day} 查的，按更新看今天的班次`);
     if (tips.length) html += `<div class="list-foot">${tips.join('<br>')}</div>`;
 
-    list.innerHTML = html + loadNextBtn;
+    setList(html + loadNextBtn);
     maybeStartListCoach();
 }
 
+let alertsShown = '';
 function renderAlerts(alerts) {
     const bar = document.getElementById('alertBar');
+    if (JSON.stringify(alerts) === alertsShown) return;
+    alertsShown = JSON.stringify(alerts);
     if (!alerts.length) { bar.hidden = true; return; }
     const title = alerts.length > 1 ? `營運公告（${alerts.length} 則）` : alerts[0].title;
     document.getElementById('alertTitle').textContent = title;
@@ -1107,22 +1038,20 @@ function renderAlerts(alerts) {
     bar.hidden = false;
 }
 
-function markRowTapped() {
-    try { localStorage.setItem(LS_ROW_TAPPED, '1'); } catch (e) {}
-}
+function markRowTapped() { store.set(LS_ROW_TAPPED, '1'); }
 // 第一次點班次先說明會開外部網站，按過「開啟」之後就直接開
 const LS_EXT_OK = "tl_ext_ok";
 let pendingExtUrl = null;
 function openTrainLink(e, a) {
     markRowTapped();
-    try { if (localStorage.getItem(LS_EXT_OK) === '1') return true; } catch (err) { return true; }
+    if (store.get(LS_EXT_OK) === '1') return true;
     e.preventDefault();
     pendingExtUrl = a.href;
     openSheet('Ext');
     return false;
 }
 function confirmExtLink() {
-    try { localStorage.setItem(LS_EXT_OK, '1'); } catch (e) {}
+    store.set(LS_EXT_OK, '1');
     if (pendingExtUrl) window.open(pendingExtUrl, '_blank', 'noopener');
     pendingExtUrl = null;
     closeModal();
@@ -1137,7 +1066,7 @@ function showToast(msg) {
     const t = document.getElementById('toastMsg');
     t.innerText = msg;
     t.classList.add('show');
-    setTimeout(() => t.classList.remove('show'), 2000);
+    clearTimeout(showToast.t); showToast.t = setTimeout(() => t.classList.remove('show'), 2000);
 }
 
 function logSystem(d){
@@ -1156,7 +1085,9 @@ function closeModal(){
         el.style.transform = '';
         el.style.transition = '';
     });
-    if (history.state && history.state.modal) history.back(); else hideModal();
+    if (!(history.state && history.state.modal)) { hideModal(); return; }
+    if (sheetClosing) return;
+    sheetClosing = true; history.back();
 }
 function hideModal() {
     const modal = document.getElementById('aboutModal');
@@ -1164,7 +1095,8 @@ function hideModal() {
     modal.classList.remove('active');
     document.querySelectorAll('.modal-page.active').forEach(p => p.classList.remove('active'));
     setBackgroundInert(false);
-    setTimeout(() => {
+    clearTimeout(sheetTimer);
+    sheetTimer = setTimeout(() => {
         modal.style.display = 'none';
         document.body.classList.remove('noscroll');
     }, 300);
@@ -1173,6 +1105,7 @@ function hideModal() {
 // 每筆自己加的瀏覽紀錄都記著第幾層，首頁是 0
 function histDepth() { return (history.state && history.state.depth) || 0; }
 window.addEventListener('popstate', () => {
+    sheetClosing = false;
     const modal = document.getElementById('aboutModal');
     const st = history.state || {};
     // iOS 往左滑（下一頁）會走到已經關掉的紀錄，Safari 先秀那頁的截圖：
@@ -1288,7 +1221,8 @@ document.addEventListener('touchmove', (e) => {
     }
 }, {passive: false});
 
-document.addEventListener('touchend', (e) => {
+// 手勢被系統中斷（來電、多指、切 App）也要收尾，不然視窗會卡在半路
+function endSheetDrag(e, cancel) {
     if (!isDragging || !dragModal) return;
 
     // Restore animation for snap back or close
@@ -1306,7 +1240,7 @@ document.addEventListener('touchend', (e) => {
         if (deltaX > 100) shouldClose = true;
     }
 
-    if (shouldClose) {
+    if (shouldClose && !cancel) {
         closeModal();
     } else {
         // Snap back
@@ -1316,7 +1250,9 @@ document.addEventListener('touchend', (e) => {
     isDragging = false;
     dragModal = null;
     dragFromList = false;
-});
+}
+document.addEventListener('touchend', (e) => endSheetDrag(e, false));
+document.addEventListener('touchcancel', (e) => endSheetDrag(e, true));
 
 const LS_FAV = "tl_favorites";
 const MAX_FAV = 6;
@@ -1410,14 +1346,10 @@ function goHome() {
     document.body.classList.add('home');
     stopAutoRefresh();
     closeResumePill();
-    // 還在載入的查詢作廢，不然回首頁後按鈕卡在「載入中」，結果回來還會畫到首頁
-    fetchSeq++; isFetching = false;
-    currentTrainData = null; isNextDayLoaded = false; isShowAll = false;
-    lastFetchedPair = { start: '', end: '' };
-    list.innerHTML = '';
-    statusMsg.innerText = ''; statusMsg.className = 'status-left';
+    if (coachKey) endCoach();       // 教學開著按返回：等於略過，不要蓋在首頁上
+    onScreen = null; isShowAll = false;
+    setList(''); setStatus(''); renderAlerts([]);
     document.getElementById('rowTools').style.display = 'none';
-    document.getElementById('alertBar').hidden = true;
     clearStations();
     setFavPanel(false);
     updateStationDisplay(); renderFavs(); updateActionButton();
@@ -1480,8 +1412,8 @@ document.addEventListener('touchend', () => endEdgeSwipe(false));
 document.addEventListener('touchcancel', () => endEdgeSwipe(true));
 
 // ---------- 收藏路線 ----------
-function getFavs() { try { return JSON.parse(localStorage.getItem(LS_FAV) || "[]"); } catch (e) { return []; } }
-function saveFavs(favs) { localStorage.setItem(LS_FAV, JSON.stringify(favs)); }
+function getFavs() { return store.list(LS_FAV); }
+function saveFavs(favs) { store.set(LS_FAV, JSON.stringify(favs)); }
 function getCurrentPair() { return { start: startStation.value, end: endStation.value }; }
 function isFavorite(s, e) { return getFavs().some(f => f.start === s && f.end === e); }
 const routeText = r => `<span class="rt">${r.start}</span><span class="route-arrow">→</span><span class="rt">${r.end}</span>`;
@@ -1557,25 +1489,23 @@ function renderFavs() {
 // ---------- 最近搜尋：最多顯示 3 筆，已收藏的不列；可以關掉（關掉時連舊紀錄一起刪） ----------
 const LS_RECENT = "tl_recent"; const LS_RECENT_OFF = "tl_recent_off";
 const homeRecent = document.getElementById('homeRecent');
-function recentOn() { try { return localStorage.getItem(LS_RECENT_OFF) !== '1'; } catch (e) { return true; } }
-function getRecent() { try { return JSON.parse(localStorage.getItem(LS_RECENT) || "[]"); } catch (e) { return []; } }
+function recentOn() { return store.get(LS_RECENT_OFF) !== '1'; }
+function getRecent() { return store.list(LS_RECENT); }
 function addRecent(s, e) {
     if (!recentOn() || isFavorite(s, e)) return;
     const list = getRecent().filter(r => !(r.start === s && r.end === e));
     list.unshift({ start: s, end: e });
-    try { localStorage.setItem(LS_RECENT, JSON.stringify(list.slice(0, 6))); } catch (err) {}
+    store.set(LS_RECENT, JSON.stringify(list.slice(0, 6)));
     renderRecent();
 }
 function clearRecent() {
-    try { localStorage.removeItem(LS_RECENT); } catch (e) {}
+    store.del(LS_RECENT);
     logSystem("Recent: Cleared"); renderRecent();
 }
 function toggleRecent() {
     const on = !recentOn();
-    try {
-        if (on) localStorage.removeItem(LS_RECENT_OFF);
-        else { localStorage.setItem(LS_RECENT_OFF, '1'); localStorage.removeItem(LS_RECENT); }
-    } catch (e) {}
+    if (on) store.del(LS_RECENT_OFF);
+    else { store.set(LS_RECENT_OFF, '1'); store.del(LS_RECENT); }
     logSystem(`Recent: ${on ? 'On' : 'Off'}`); renderRecent();
 }
 function renderRecent() {
@@ -1622,7 +1552,11 @@ function deleteFavorite(i, collapsed) {
 function undoDelete() {
     if (!undoFav) return;
     const favs = getFavs();
-    if (!favs.some(f => f.start === undoFav.r.start && f.end === undoFav.r.end)) { favs.splice(undoFav.i, 0, undoFav.r); saveFavs(favs); }
+    if (!favs.some(f => f.start === undoFav.r.start && f.end === undoFav.r.end)) {
+        // 刪掉後又收藏了別條，滿了就不能再放回來
+        if (favs.length >= MAX_FAV) { hideUndo(); showToast(`收藏最多 ${MAX_FAV} 條`); return; }
+        favs.splice(undoFav.i, 0, undoFav.r); saveFavs(favs);
+    }
     const i = undoFav.i;
     logSystem("Fav: Undo"); hideUndo(); renderFavs();
     const row = homeFavs.querySelector(`.home-fav[data-i="${i}"]`);
@@ -1756,8 +1690,8 @@ homeFavs.addEventListener('pointercancel', endFavDrag);
 const LS_COACH_LIST = "tl_coach_list_v1";
 let coachSteps = [], coachIdx = 0, coachKey = null;
 
-function coachSeen(key) { try { return localStorage.getItem(key) === '1'; } catch (e) { return true; } }
-function coachMark(key) { try { localStorage.setItem(key, '1'); } catch (e) {} }
+function coachSeen(key) { return store.get(key) === '1'; }
+function coachMark(key) { store.set(key, '1'); }
 function modalOpen() { return document.getElementById('aboutModal').style.display === 'flex'; }
 
 // 教學用的示範班次（不依賴真實資料，每一步都看得到）
@@ -1807,7 +1741,7 @@ function endCoach() {
 function maybeStartListCoach() {
     if (coachSeen(LS_COACH_LIST) || coachKey || modalOpen()) return;
     if (!document.querySelector('#cardList .row')) return;
-    setTimeout(() => { if (!coachKey && !modalOpen() && !coachSeen(LS_COACH_LIST)) startCoach(LS_COACH_LIST); }, 700);
+    setTimeout(() => { if (!coachKey && !modalOpen() && !isHome() && !coachSeen(LS_COACH_LIST)) startCoach(LS_COACH_LIST); }, 700);
 }
 function replayCoach() {
     const wasOpen = modalOpen();
