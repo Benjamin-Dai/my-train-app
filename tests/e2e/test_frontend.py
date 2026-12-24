@@ -37,6 +37,7 @@ class World:
         self.alerts = []
         # (車次, 發車, 抵達)：05:10 到 23:40 每 20 分鐘一班，再加兩班午夜後才到臺北的
         self.trains = [(str(1000 + i), hm(310 + i * 20), hm(350 + i * 20)) for i in range(56)] + [('5001', '00:12', '00:50'), ('5003', '00:27', '01:05')]
+        self.day_list = 404         # 當天全部班次：404，或 200（900 班，都不經過要查的站）
         self.api = 'ok'             # ok / hang（不回應）/ down（連不上）
         self.api_delay = 0
         self.page_status = 200      # 網頁本身
@@ -80,6 +81,9 @@ class FakeTDX:
                 'TrainInfo': {'TrainNo': no, 'TrainTypeName': {'Zh_tw': '區間車'}, 'SuspendedFlag': 0},
                 'StopTimes': [{'StationID': start, 'DepartureTime': dep}, {'StationID': end, 'ArrivalTime': arr}],
             } for no, dep, arr in world.trains]})
+        if '/TrainDate/' in url and world.day_list == 200:
+            stop = {'StationID': '4400', 'ArrivalTime': '08:00', 'DepartureTime': '08:01'}
+            return FakeResponse(200, {'TrainTimetables': [{'TrainInfo': {'TrainNo': str(i)}, 'StopTimes': [stop]} for i in range(900)]})
         return FakeResponse(404, {})
 
 
@@ -247,6 +251,16 @@ class SearchTests(PageTest):
         self.route(end='板橋')
         self.assertIn('查詢太頻繁', self.text('#cardList'))
         self.assertIn('查詢次數已滿', self.text('#btnAction'))
+
+    def test_no_direct_train_is_not_called_missing_data(self):
+        self.open()
+        world.trains, world.day_list = [], 200
+        self.route()
+        self.assertIn('這兩站之間沒有直達車', self.text('body'))
+        self.open()
+        world.trains = []                                           # 什麼都抓不到：不能說死
+        self.route()
+        self.assertIn('可能是資料暫缺', self.text('body'))
 
     def test_reminder_after_switching_back(self):
         self.open()

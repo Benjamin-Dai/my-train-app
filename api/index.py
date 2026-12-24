@@ -55,6 +55,8 @@ EMPTY_ROUTE_CACHE_TTL = 300     # TDX 回空的時刻表只快取 5 分鐘：常
 GENERAL_KEY = "v3_general_tt"  # 定期時刻表（壓縮過），每日時刻表空的時候備援用
 DAY_ALL_KEY = "v3_dayall_"      # + 日期：當天全部班次（壓縮過），起訖站查詢回空時的第一個備援
 DAY_ALL_TTL = 2 * 3600
+DAY_ALL_MIN = 300              # 當天全部班次平常約 900 班；比這個少就當成資料不完整，不能拿來斷定「沒有直達車」
+NO_TRAIN_TTL = 1800            # 確定沒有直達車的路線快取 30 分鐘
 EMPTY_PACKED_TTL = 300          # 整份時刻表 TDX 回空或失敗：5 分鐘內不再打，不然每條新路線都多打一次 TDX，連續查就撞 429
 EMPTY_MARK = "-"
 GENERAL_CACHE_TTL = 6 * 3600     # 定期時刻表很少變
@@ -65,9 +67,10 @@ QUERY_RATE_WINDOW = 60
 OVERNIGHT_END = "04:00"         # 不知道列車幾點始發時，凌晨 4 點前的當成跨夜車（見 is_next_day）
 RATE_LIMIT_WAIT = 0.8           # TDX 回 429（太頻繁）時，等這麼久再重試一次
 
-ALERT_KEY = "tra_alert_v1"
+ALERT_KEY = "tra_alert_v2"
 ALERT_CACHE_TTL = 600           # 營運通阻公告快取 10 分鐘（TDX 公告平常很少變）
 ALERT_FAIL_TTL = 300            # 抓不到時，5 分鐘內不再重試
+ALERT_KEEP = 3600               # 抓不到時，先沿用一小時內抓到的公告
 
 TOKEN_KEY = "tdx_token"
 DELAY_KEY = "v3_tra_delay_data"
@@ -235,6 +238,19 @@ def general_route(packed, start_id, end_id, date_str):
     return out
 
 
+def no_direct_train(packed, start_id, end_id):
+    """當天全部班次裡確定沒有這條路線（整班停駛的也算有）。沒有資料、或班數少到像資料不完整，都不能斷定。"""
+    try:
+        trains = json.loads(zlib.decompress(base64.b64decode(packed)))
+    except Exception:
+        return False
+    for row in trains:
+        ids = [x.split("|")[0] for x in row[3]]
+        if start_id in ids and end_id in ids[ids.index(start_id) + 1:]:
+            return False
+    return len(trains) >= DAY_ALL_MIN
+
+
 def v2_od_to_v3(items, start_id, end_id):
     """v2 起訖站每日時刻表（DailyTrainInfo / OriginStopTime / DestinationStopTime）轉成 v3 的 TrainInfo / StopTimes。"""
     out = []
@@ -327,6 +343,18 @@ def redis_mget_and_count(keys, counter_key, window):
         return {}, 0
 
 
+def read_packed(key):
+    """Redis 裡的整份時刻表。沒有就回 None；剛問過 TDX、但 TDX 沒資料的話是 EMPTY_MARK。"""
+    if not redis_ready():
+        return None
+    try:
+        c = redis_client.get(key)
+        return c.decode() if c else None
+    except Exception as e:
+        redis_failed(f"GET {key}", e)
+        return None
+
+
 def redis_set(key, value, ex):
     if not redis_ready():
         return
@@ -380,26 +408,33 @@ class handler(BaseHTTPRequestHandler):
         raise Exception(f"Alert Error: {last}")
 
     def get_alerts(self, cached_raw, get_headers, now_aware):
-        if cached_raw is not None:
-            try:
-                return json.loads(cached_raw)
-            except Exception:
-                pass
+        """快取：got = 上次抓到的時間，next = 什麼時候再問 TDX。"""
+        now = int(now_aware.timestamp())
+        try:
+            c = json.loads(cached_raw)
+            got, next_ask, alerts = c["got"], c["next"], c["alerts"]
+        except Exception:
+            got, next_ask, alerts = 0, 0, []
+        if now < next_ask:
+            return alerts
         try:
             raw, _ = self.fetch_alert_raw(get_headers)
-            alerts = parse_alerts(raw, now_aware)
-            redis_set(ALERT_KEY, json.dumps(alerts, ensure_ascii=False), ALERT_CACHE_TTL)
-            return alerts
+            got, next_ask, alerts = now, now + ALERT_CACHE_TTL, parse_alerts(raw, now_aware)
         except Exception as e:
             print(f"Alert fetch failed: {e}")
-            redis_set(ALERT_KEY, "[]", ALERT_FAIL_TTL)
-            return []
+            next_ask = now + ALERT_FAIL_TTL
+            if now - got > ALERT_KEEP:  # 抓失敗不代表狀況解除了，一小時內抓到的先繼續顯示
+                alerts = []
+        redis_set(ALERT_KEY, json.dumps({"got": got, "next": next_ask, "alerts": alerts}, ensure_ascii=False), ALERT_KEEP + ALERT_CACHE_TTL)
+        return alerts
 
     def get_route_timetable(self, start_id, end_id, date_str, cached_raw, get_headers):
         if cached_raw:
             try:
                 val = json.loads(cached_raw)
                 if isinstance(val, dict) and val.get("empty"):
+                    if not val.get("sure"):
+                        self.no_data = True
                     return ([], "Redis")
                 if isinstance(val, dict) and "general" in val:
                     self.used_general = True
@@ -417,6 +452,11 @@ class handler(BaseHTTPRequestHandler):
             if raw_list:
                 redis_set(route_key(start_id, end_id, date_str), json.dumps(raw_list), ROUTE_CACHE_TTL)
                 return (raw_list, status_str)
+            # 空的有兩種：真的沒有直達車，或 TDX 沒資料。Redis 裡有當天全部班次的話先看它，確定沒有就不用再問 TDX
+            # （免費版每分鐘只能問 5 次，原本查一次這種路線就用掉 4 次，後面的人都查不到）
+            if no_direct_train(read_packed(DAY_ALL_KEY + date_str), start_id, end_id):
+                redis_set(route_key(start_id, end_id, date_str), json.dumps({"empty": True, "sure": True}), NO_TRAIN_TTL)
+                return ([], status_str)
             # v3 每日時刻表整個空掉（2026-11-23 起全部路線都 0 班）：先問 v2 每日時刻表（含當天停駛／加開）
             v2 = fetch_v2_od(start_id, end_id, date_str, get_headers)
             if v2:
@@ -432,7 +472,10 @@ class handler(BaseHTTPRequestHandler):
                 self.used_general = True
                 redis_set(route_key(start_id, end_id, date_str), json.dumps({"general": gen}), GENERAL_ROUTE_TTL)
                 return (gen, "General")
-            redis_set(route_key(start_id, end_id, date_str), json.dumps({"empty": True}), EMPTY_ROUTE_CACHE_TTL)
+            sure = src == "Daily"  # 當天全部班次裡確定沒有
+            if not sure:
+                self.no_data = True
+            redis_set(route_key(start_id, end_id, date_str), json.dumps({"empty": True, "sure": sure}), NO_TRAIN_TTL if sure else EMPTY_ROUTE_CACHE_TTL)
             return (raw_list, status_str)
         elif res.status_code == 429:
             # 重試後 TDX 還是嫌太頻繁：回給前端「查詢的人太多」，不要當成連線錯誤
@@ -442,14 +485,9 @@ class handler(BaseHTTPRequestHandler):
 
     def packed_timetable(self, key, url, ttl, get_headers):
         """整份時刻表（當天全部班次或定期時刻表）：先看 Redis，沒有才打 TDX，壓縮後給所有路線共用。"""
-        if redis_ready():
-            try:
-                c = redis_client.get(key)
-                if c:
-                    c = c.decode()
-                    return None if c == EMPTY_MARK else c
-            except Exception as e:
-                redis_failed(f"GET {key}", e)
+        c = read_packed(key)
+        if c:
+            return None if c == EMPTY_MARK else c
         res = tdx_get(url, get_headers())
         if res.status_code != 200:
             print(f"{url}: {res.status_code}")
@@ -465,7 +503,8 @@ class handler(BaseHTTPRequestHandler):
         return packed
 
     def general_fallback(self, start_id, end_id, date_str, get_headers):
-        """起訖站查詢回空時：先用當天全部班次自己篩；還是沒有再用定期時刻表。回傳 (班次, 來源)。"""
+        """起訖站查詢回空時：先用當天全部班次自己篩；還是沒有再用定期時刻表。回傳 (班次, 來源)。
+        ([], "Daily") 是當天全部班次裡確定沒有這條路線：不能再拿定期時刻表的班次出來，那些今天沒開。"""
         for key, url, ttl, src in (
             (DAY_ALL_KEY + date_str, f"{API_BASE_V3}/DailyTrainTimetable/TrainDate/{date_str}", DAY_ALL_TTL, "Daily"),
             (GENERAL_KEY, f"{API_BASE_V3}/GeneralTrainTimetable", GENERAL_CACHE_TTL, "General"),
@@ -474,7 +513,7 @@ class handler(BaseHTTPRequestHandler):
                 packed = self.packed_timetable(key, url, ttl, get_headers)
                 if packed:
                     found = general_route(packed, start_id, end_id, date_str)
-                    if found:
+                    if found or (src == "Daily" and no_direct_train(packed, start_id, end_id)):
                         return (found, src)
             except Exception as e:
                 print(f"{src} fallback failed: {e}")
@@ -836,6 +875,7 @@ class handler(BaseHTTPRequestHandler):
         keys = [TOKEN_KEY, DELAY_KEY, ALERT_KEY, route_key(start_id, end_id, today_str)]
         self.suspended_count = 0
         self.used_general = False
+        self.no_data = False  # 時刻表是空的，而且不能確定真的沒有直達車
         if want_next_day: keys.append(route_key(start_id, end_id, tomorrow_str))
         if need_yesterday: keys.append(route_key(start_id, end_id, yesterday_str))
         cached, query_count = redis_mget_and_count(keys, f"rl:query:{self.client_ip()}", QUERY_RATE_WINDOW)
@@ -898,8 +938,8 @@ class handler(BaseHTTPRequestHandler):
                     final_result.append(p)
 
             result = sorted(final_result, key=lambda x: x['sort_key'])
-            # TDX 時刻表整個是空的（不是被過濾掉）：可能是 TDX 暫時沒資料，前端不能直接說「沒有直達車」
-            route_empty = not raw_today and not raw_tmrw and not raw_yest
+            # 時刻表整個是空的（不是被過濾掉），又不能確定真的沒有直達車：可能是 TDX 暫時沒資料，前端不能直接說「沒有直達車」
+            route_empty = not raw_today and not raw_tmrw and not raw_yest and self.no_data
 
             self.send_response(200)
             self.send_header('Content-type', 'application/json')

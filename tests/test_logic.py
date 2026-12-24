@@ -367,6 +367,72 @@ class DayAllFallbackTests(unittest.TestCase):
             index.tdx_get, index.redis_set = orig
 
 
+class NoDirectTrainTests(unittest.TestCase):
+    """真的沒有直達車的兩站：看當天全部班次就知道，不能把 TDX 每分鐘 5 次的額度用光。"""
+    DATE = "2026-11-24"
+
+    def setUp(self):
+        self._orig = (index.tdx_get, index.redis_set, index.redis_client)
+        self.saved, self.calls = {}, []
+        index.redis_set = lambda k, v, ex: self.saved.__setitem__(k, (v, ex))
+        index.redis_client = types.SimpleNamespace(get=lambda k: self.saved[k][0].encode() if k in self.saved else None)
+
+    def tearDown(self):
+        index.tdx_get, index.redis_set, index.redis_client = self._orig
+
+    def train(self, no, ids, flag=0):
+        return {"TrainInfo": {"TrainNo": str(no), "TrainTypeName": {"Zh_tw": "區間"}, "SuspendedFlag": flag},
+                "StopTimes": [{"StationID": s, "ArrivalTime": f"{8 + i:02d}:00", "DepartureTime": f"{8 + i:02d}:01"} for i, s in enumerate(ids)]}
+
+    def ask(self, day, start="7331", end="3300"):
+        self.calls = []
+        general = [self.train(9, ["7331", "3300"])]  # 定期時刻表有這班，但今天沒開
+        def get(url, headers):
+            self.calls.append(next(n for n in ("TrainDate", "General", "/v2/", "/OD/") if n in url))
+            body = {"TrainDate": {"TrainTimetables": day}, "General": {"TrainTimetables": general}, "/v2/": [], "/OD/": {"TrainTimetables": []}}[self.calls[-1]]
+            return types.SimpleNamespace(status_code=200, headers={}, json=lambda: body)
+        index.tdx_get = get
+        ctx = types.SimpleNamespace(get_header_info=lambda r: "API", no_data=False)
+        ctx.packed_timetable = lambda *a: index.handler.packed_timetable(ctx, *a)
+        ctx.general_fallback = lambda *a: index.handler.general_fallback(ctx, *a)
+        key = index.route_key(start, end, self.DATE)
+        cached = self.saved[key][0].encode() if key in self.saved else None
+        raw, _ = index.handler.get_route_timetable(ctx, start, end, self.DATE, cached, lambda: {})
+        return [t["TrainInfo"]["TrainNo"] for t in raw], ctx.no_data
+
+    def full_day(self, *extra):
+        return [self.train(1000 + i, ["1000", "1080", "3300"]) for i in range(index.DAY_ALL_MIN)] + list(extra)
+
+    def test_full_day_list_settles_it(self):
+        day = self.full_day()
+        self.assertEqual(self.ask(day), ([], False))
+        self.assertEqual(self.calls, ["/OD/", "/v2/", "TrainDate"])  # 不問定期時刻表
+        self.assertEqual(self.ask(day), ([], False))
+        self.assertEqual(self.calls, [])                             # 記住了
+        self.assertEqual(self.ask(day, "3300", "1000"), ([], False))
+        self.assertEqual(self.calls, ["/OD/"])                       # 別的路線（反方向）直接看手上那份
+        self.assertEqual(self.saved[index.route_key("3300", "1000", self.DATE)][1], index.NO_TRAIN_TTL)
+
+    def test_short_day_list_is_not_trusted(self):
+        self.assertEqual(self.ask([self.train(1, ["1000", "1080"])]), (["9"], False))  # 照舊往下找定期時刻表
+        self.assertEqual(self.ask([self.train(1, ["1000", "1080"])], "7331", "1000"), ([], True))
+        self.assertEqual(self.saved[index.route_key("7331", "1000", self.DATE)][1], index.EMPTY_ROUTE_CACHE_TTL)
+
+    def test_suspended_train_still_counts_as_a_route(self):
+        packed = index.compact_general(self.full_day(self.train(1, ["7331", "3300"], flag=1)))
+        self.assertFalse(index.no_direct_train(packed, "7331", "3300"))
+        self.assertTrue(index.no_direct_train(packed, "3300", "7331"))
+
+    def test_loop_train_passing_a_station_twice(self):
+        packed = index.compact_general(self.full_day(self.train(1, ["1000", "7331", "4400", "1000"])))
+        self.assertFalse(index.no_direct_train(packed, "4400", "1000"))
+        self.assertFalse(index.no_direct_train(packed, "1000", "1000"))
+
+    def test_nothing_or_garbage_settles_nothing(self):
+        for bad in (None, index.EMPTY_MARK, "", "eJw="):
+            self.assertFalse(index.no_direct_train(bad, "7331", "3300"))
+
+
 class V2FallbackTests(unittest.TestCase):
     def v2_item(self, no, dep, arr, flag=0, start="3360", end="1020"):
         return {"TrainDate": "2026-11-24",
@@ -450,9 +516,54 @@ class AlertTimeoutTests(unittest.TestCase):
         try:
             ctx = types.SimpleNamespace(fetch_alert_raw=lambda h: index.handler.fetch_alert_raw(None, h))
             self.assertEqual(index.handler.get_alerts(ctx, None, dict, NOW), [])
-            self.assertEqual((calls, saved), ([index.ALERT_TIMEOUT], [("[]", index.ALERT_FAIL_TTL)]))
+            self.assertEqual(calls, [index.ALERT_TIMEOUT])
+            self.assertEqual(len(saved), 1)
+            # 記住這次失敗：5 分鐘內不再問 TDX
+            soon = NOW + timedelta(seconds=index.ALERT_FAIL_TTL - 1)
+            self.assertEqual(index.handler.get_alerts(ctx, saved[0][0], dict, soon), [])
+            self.assertEqual(len(calls), 1)
         finally:
             index.tdx_get, index.redis_set = orig
+
+
+class AlertCacheTests(unittest.TestCase):
+    """公告抓失敗一次，正在進行的公告不能就這樣消失。"""
+
+    def setUp(self):
+        self._orig = index.redis_set
+        self.cache, self.calls = None, 0
+        index.redis_set = lambda k, v, ex: setattr(self, 'cache', v)
+
+    def tearDown(self):
+        index.redis_set = self._orig
+
+    def ask(self, minute, reply):
+        def fetch(get_headers):
+            self.calls += 1
+            if reply is None:
+                raise Exception("Alert Error: HTTP 500")
+            return {"Alerts": [{"Title": t, "Status": 2} for t in reply]}, "v3"
+        out = index.handler.get_alerts(types.SimpleNamespace(fetch_alert_raw=fetch), self.cache, dict, NOW + timedelta(minutes=minute))
+        return [a["title"] for a in out]
+
+    def test_failure_keeps_ongoing_alert(self):
+        self.assertEqual(self.ask(0, ["號誌故障"]), ["號誌故障"])
+        self.assertEqual(self.ask(5, []), ["號誌故障"])       # 10 分鐘內用快取
+        self.assertEqual(self.ask(11, None), ["號誌故障"])    # 抓失敗：沿用
+        self.assertEqual(self.ask(13, []), ["號誌故障"])      # 失敗後 5 分鐘內不再問
+        self.assertEqual(self.calls, 2)
+        self.assertEqual(self.ask(17, []), [])                # 抓到了，已經解除
+        self.assertEqual(self.ask(28, None), [])              # 解除的不會再跑出來
+
+    def test_old_alert_dropped_when_tdx_stays_down(self):
+        self.ask(0, ["號誌故障"])
+        self.assertEqual(self.ask(59, None), ["號誌故障"])
+        self.assertEqual(self.ask(65, None), [])
+
+    def test_unreadable_cache_is_ignored(self):
+        for bad in (b"[]", b"oops", b'{"got": 1}', None):
+            self.cache = bad
+            self.assertEqual(self.ask(0, ["停駛"]), ["停駛"])
 
 
 class RedisTests(unittest.TestCase):
