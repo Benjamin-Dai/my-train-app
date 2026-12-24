@@ -254,7 +254,7 @@ body.tick-b .led-dot.bottom { opacity: 1; box-shadow: 0 0 6px var(--accent); }
     box-shadow: 0 6px 24px rgba(0,0,0,.8); z-index: 950; opacity: 0; pointer-events: none; transition: opacity .2s, transform .2s; touch-action: none;
 }
 .undo-bar.show { opacity: 1; transform: translate(-50%, 0); pointer-events: auto; }
-.undo-bar span { overflow: hidden; text-overflow: ellipsis; }
+#undoText { overflow: hidden; text-overflow: ellipsis; }
 .undo-bar button { height: 100%; padding: 0 18px; color: var(--accent); font-weight: 700; font-size: 14px; border-left: 1px solid #ccc; }
 .undo-bar .route-arrow { margin: 0 4px; }
 .toast-msg {

@@ -467,6 +467,17 @@ class SheetTests(PageTest):
         self.js("() => { deleteFavorite(0, true); saveFavs([...getFavs(), { start: '臺北', end: '基隆' }]); undoDelete(); }")
         self.assertEqual(self.js('getFavs().length'), 6)
 
+    def test_undo_text_sits_on_one_line(self):
+        self.open(storage={'tl_favorites': json.dumps([{'start': '臺北', 'end': '新竹'}])})
+        tops = self.js("""() => {
+            deleteFavorite(0, true);
+            const box = document.getElementById('undoText'), words = document.createRange();
+            words.selectNodeContents(box.firstChild);
+            return [words, ...box.querySelectorAll('.rt')].map(x => x.getBoundingClientRect().top);
+        }""")
+        self.assertEqual(len(tops), 3)
+        self.assertLess(max(tops) - min(tops), 1.5)
+
 
 class ServiceWorkerTests(PageTest):
     def visit_twice(self):
