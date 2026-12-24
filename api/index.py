@@ -13,6 +13,8 @@ import secrets
 from datetime import datetime, timedelta, timezone
 from urllib.parse import parse_qs, urlparse
 import redis
+from redis.backoff import NoBackoff
+from redis.retry import Retry
 
 try:
     from .stations import STATION_MAP
@@ -34,6 +36,7 @@ TW_TZ = timezone(timedelta(hours=8))
 HTTP = requests.Session()
 # (連線逾時, 讀取逾時) 秒：TDX 卡住時不要一直等
 TDX_TIMEOUT = (3.05, 8)
+ALERT_TIMEOUT = (2, 2)          # 營運公告只是附帶的，慢的話就先不等，不要拖住班次
 
 # 開發者後台（只用來看使用者回報）
 ADMIN_PASS = os.environ.get('ADMIN_PASS')
@@ -59,6 +62,7 @@ GENERAL_ROUTE_TTL = 1800         # 用定期時刻表算出來的路線只快取
 WEEKDAYS = ["Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday", "Sunday"]
 QUERY_RATE_MAX = 40            # 同一個 IP 每分鐘最多查詢幾次（正常使用遠低於這個數字）
 QUERY_RATE_WINDOW = 60
+OVERNIGHT_END = "04:00"         # 不知道列車幾點始發時，凌晨 4 點前的當成跨夜車（見 is_next_day）
 RATE_LIMIT_WAIT = 0.8           # TDX 回 429（太頻繁）時，等這麼久再重試一次
 
 ALERT_KEY = "tra_alert_v1"
@@ -69,16 +73,36 @@ TOKEN_KEY = "tdx_token"
 DELAY_KEY = "v3_tra_delay_data"
 DELAY_CACHE_TTL = 120           # 誤點快取 2 分鐘（列車經過報點站才會更新，更短只是多打 TDX）
 
+REDIS_TIMEOUT = 2               # 秒。沒設的話連線斷掉時會一直等，整個查詢跟著卡住
+REDIS_PAUSE = 10                # Redis 沒反應就先跳過它 10 秒，不然同一次查詢裡每個讀寫都要再等一次
+redis_pause_until = 0
+
+
+def make_redis(url):
+    # 重試一次：函式閒置太久時舊連線常常已經被關掉，換一條新的就好
+    return redis.from_url(url, socket_connect_timeout=REDIS_TIMEOUT, socket_timeout=REDIS_TIMEOUT, retry=Retry(NoBackoff(), 1))
+
+
 # 不在啟動時 ping：連線會在第一次下指令時才建立，省掉冷啟動多一趟來回
 redis_client = None
 if KV_URL:
     try:
-        redis_client = redis.from_url(KV_URL)
+        redis_client = make_redis(KV_URL)
     except Exception as e:
         print(f"Redis Init Error: {e}")
         redis_client = None
 else:
     print("Warning: No Redis URL found.")
+
+
+def redis_ready():
+    return redis_client is not None and time.time() >= redis_pause_until
+
+
+def redis_failed(what, e):
+    global redis_pause_until
+    redis_pause_until = time.time() + REDIS_PAUSE
+    print(f"Redis {what} Error: {e}")
 
 
 def _flag(v):
@@ -97,6 +121,17 @@ def is_suspended(info, dep_stop, arr_stop):
     if flag == 2:
         return _flag(dep_stop.get('SuspendedFlag')) == 1 or _flag(arr_stop.get('SuspendedFlag')) == 1
     return False
+
+
+def is_next_day(info, stop_times, dep_time):
+    """TDX 照「始發那天」編班次，半夜 12 點後才到的站也在同一天的清單裡，日期要加一天。
+    有始發站的時間就直接比；清單裡沒有始發站，只能把凌晨 4 點前的當成跨夜。"""
+    origin = info.get('StartingStationID')
+    for stop in stop_times:
+        if (stop.get('StationID') == origin) if origin else (stop.get('StopSequence') == 1):
+            if stop.get('DepartureTime'):
+                return dep_time < stop['DepartureTime']
+    return dep_time < OVERNIGHT_END
 
 
 def _text(v):
@@ -192,9 +227,11 @@ def general_route(packed, start_id, end_id, date_str):
         _, arr, arr_dep = stops[j].split("|")
         dep = dep or stops[i].split("|")[1]
         arr = arr or arr_dep
-        out.append({"TrainInfo": {"TrainNo": no, "TrainTypeName": {"Zh_tw": type_zh}},
-                    "StopTimes": [{"StationID": start_id, "DepartureTime": dep},
-                                  {"StationID": end_id, "ArrivalTime": arr}]})
+        stop_times = [{"StationID": start_id, "DepartureTime": dep}, {"StationID": end_id, "ArrivalTime": arr}]
+        if i > 0:  # 附上始發站，才知道到這站時是不是已經過了午夜
+            stop_times.append({"StationID": ids[0], "DepartureTime": stops[0].split("|")[2]})
+        out.append({"TrainInfo": {"TrainNo": no, "TrainTypeName": {"Zh_tw": type_zh}, "StartingStationID": ids[0]},
+                    "StopTimes": stop_times})
     return out
 
 
@@ -212,8 +249,8 @@ def v2_od_to_v3(items, start_id, end_id):
         if not info.get('TrainNo') or o.get('StationID') != start_id or d.get('StationID') != end_id:
             continue
         out.append({"TrainInfo": {"TrainNo": info.get('TrainNo'), "TrainTypeName": info.get('TrainTypeName') or {},
-                                  "SuspendedFlag": info.get('SuspendedFlag')},
-                    "StopTimes": [{"StationID": start_id, "DepartureTime": o.get('DepartureTime'), "SuspendedFlag": o.get('SuspendedFlag')},
+                                  "StartingStationID": info.get('StartingStationID'), "SuspendedFlag": info.get('SuspendedFlag')},
+                    "StopTimes": [{"StationID": start_id, "StopSequence": o.get('StopSequence'), "DepartureTime": o.get('DepartureTime'), "SuspendedFlag": o.get('SuspendedFlag')},
                                   {"StationID": end_id, "ArrivalTime": d.get('ArrivalTime'), "SuspendedFlag": d.get('SuspendedFlag')}]})
     return out
 
@@ -231,31 +268,53 @@ def fetch_v2_od(start_id, end_id, date_str, get_headers):
         return []
 
 
-def tdx_get(url, headers):
-    """打 TDX；碰到 429（請求太頻繁）就等一下再試一次。"""
-    res = HTTP.get(url, headers=headers, timeout=TDX_TIMEOUT)
+def fetch_token():
+    try:
+        res = HTTP.post(AUTH_URL, data={'grant_type': 'client_credentials', 'client_id': CLIENT_ID, 'client_secret': CLIENT_SECRET}, timeout=TDX_TIMEOUT)
+        if res.status_code != 200:
+            return None
+        data = res.json()
+        token = data.get('access_token')
+        if token:
+            redis_set(TOKEN_KEY, token, max(data.get('expires_in', 86400) - 600, 60))
+        return token
+    except Exception:
+        return None
+
+
+def header_source(cached_token):
+    """回傳 get_headers()。真的要打 TDX 才拿 token；同一次請求共用同一份，tdx_get 換了新 token 後面都跟著用。"""
+    headers = {}
+    def get_headers():
+        if not headers:
+            token = cached_token.decode('utf-8') if cached_token else fetch_token()
+            if not token:
+                raise Exception("Auth Failed")
+            headers['authorization'] = f'Bearer {token}'
+        return headers
+    return get_headers
+
+
+def tdx_get(url, headers, timeout=TDX_TIMEOUT):
+    """打 TDX。429（請求太頻繁）等一下再試一次；401（存著的 token 提早失效）換一個新的再試一次。"""
+    res = HTTP.get(url, headers=headers, timeout=timeout)
     if res.status_code == 429:
         time.sleep(RATE_LIMIT_WAIT)
-        res = HTTP.get(url, headers=headers, timeout=TDX_TIMEOUT)
+        res = HTTP.get(url, headers=headers, timeout=timeout)
+    elif res.status_code == 401:
+        token = fetch_token()
+        if token:
+            headers['authorization'] = f'Bearer {token}'
+            res = HTTP.get(url, headers=headers, timeout=timeout)
     return res
-
-
-def redis_mget(keys):
-    """一次來回讀回所有需要的快取，回傳 {key: bytes}；失敗就當作全部沒快取。"""
-    if not redis_client or not keys:
-        return {}
-    try:
-        values = redis_client.mget(keys)
-        return {k: v for k, v in zip(keys, values) if v is not None}
-    except Exception as e:
-        print(f"Redis MGET Error: {e}")
-        return {}
 
 
 def redis_mget_and_count(keys, counter_key, window):
     """讀快取的同時把查詢次數 +1，一次 Redis 往返完成。回傳 ({key: bytes}, 次數)。"""
-    if not redis_client or not keys:
+    if not redis_ready():
         return {}, 0
+    # 每個時段用自己的 key：同一個 key 每次查詢都延長期限的話，一直有人查（例如宿舍共用 IP）就永遠不會歸零
+    counter_key = f"{counter_key}:{int(time.time() // window)}"
     try:
         pipe = redis_client.pipeline(transaction=False)
         pipe.mget(keys)
@@ -264,34 +323,20 @@ def redis_mget_and_count(keys, counter_key, window):
         values, count, _ = pipe.execute()
         return {k: v for k, v in zip(keys, values) if v is not None}, int(count)
     except Exception as e:
-        print(f"Redis pipeline Error: {e}")
+        redis_failed("pipeline", e)
         return {}, 0
 
 
 def redis_set(key, value, ex):
-    if not redis_client:
+    if not redis_ready():
         return
     try:
         redis_client.set(key, value, ex=ex)
-    except Exception:
-        pass
+    except Exception as e:
+        redis_failed("SET", e)
 
 
 class handler(BaseHTTPRequestHandler):
-
-    def fetch_token(self):
-        try:
-            res = HTTP.post(AUTH_URL, data={'grant_type': 'client_credentials', 'client_id': CLIENT_ID, 'client_secret': CLIENT_SECRET}, timeout=TDX_TIMEOUT)
-            if res.status_code != 200:
-                return None
-            data = res.json()
-            token = data.get('access_token')
-            expires = data.get('expires_in', 86400)
-            if token:
-                redis_set(TOKEN_KEY, token, max(expires - 600, 60))
-            return token
-        except Exception:
-            return None
 
     def get_header_info(self, res):
         val = None
@@ -300,15 +345,12 @@ class handler(BaseHTTPRequestHandler):
         if val: return f"API(剩:{val})"
         return "API"
 
-    def get_delays(self, cached_raw, get_headers, allow_api=True):
+    def get_delays(self, cached_raw, get_headers):
         if cached_raw:
             try:
                 return (json.loads(cached_raw), "Redis")
             except Exception:
                 pass
-
-        if not allow_api:
-            return ({}, "Skipped")
 
         res = tdx_get(f"{API_BASE_V2}/LiveTrainDelay", get_headers())
         if res.status_code == 200:
@@ -326,10 +368,13 @@ class handler(BaseHTTPRequestHandler):
         last = None
         for base in (API_BASE_V3, API_BASE_V2):
             try:
-                res = tdx_get(f"{base}/Alert", get_headers())
+                res = tdx_get(f"{base}/Alert", get_headers(), ALERT_TIMEOUT)
                 if res.status_code == 200:
                     return res.json(), base.rsplit('/', 3)[-3]
                 last = f"HTTP {res.status_code}"
+            except requests.Timeout as e:
+                last = str(e)
+                break  # 已經等過一次了，不再等 v2
             except Exception as e:
                 last = str(e)
         raise Exception(f"Alert Error: {last}")
@@ -397,14 +442,14 @@ class handler(BaseHTTPRequestHandler):
 
     def packed_timetable(self, key, url, ttl, get_headers):
         """整份時刻表（當天全部班次或定期時刻表）：先看 Redis，沒有才打 TDX，壓縮後給所有路線共用。"""
-        if redis_client:
+        if redis_ready():
             try:
                 c = redis_client.get(key)
                 if c:
                     c = c.decode()
                     return None if c == EMPTY_MARK else c
             except Exception as e:
-                print(f"{key} cache read failed: {e}")
+                redis_failed(f"GET {key}", e)
         res = tdx_get(url, get_headers())
         if res.status_code != 200:
             print(f"{url}: {res.status_code}")
@@ -435,8 +480,9 @@ class handler(BaseHTTPRequestHandler):
                 print(f"{src} fallback failed: {e}")
         return ([], None)
 
-    def process_daily_list(self, raw_list, date_str, start_id, end_id, delays, now_aware, fix_crossing_night=False):
+    def process_daily_list(self, raw_list, date_str, start_id, end_id, delays, now_aware):
         processed = []
+        today_start = now_aware.replace(hour=0, minute=0, second=0, microsecond=0)
         for item in raw_list:
             info = item.get('TrainInfo', {})
             no = info.get('TrainNo')
@@ -449,8 +495,18 @@ class handler(BaseHTTPRequestHandler):
                 if s_id == start_id: dep_time = stop.get('DepartureTime'); dep_stop = stop
                 elif s_id == end_id: arr_time = stop.get('ArrivalTime'); arr_stop = stop
             if not dep_time or not arr_time: continue 
+
+            dep_dt = datetime.strptime(f"{date_str} {dep_time}", "%Y-%m-%d %H:%M").replace(tzinfo=TW_TZ)
+            arr_dt = datetime.strptime(f"{date_str} {arr_time}", "%Y-%m-%d %H:%M").replace(tzinfo=TW_TZ)
+            if is_next_day(info, stop_times, dep_time):
+                dep_dt += timedelta(days=1)
+                arr_dt += timedelta(days=1)
+            if arr_dt < dep_dt: arr_dt += timedelta(days=1)
+
             if is_suspended(info, dep_stop, arr_stop):
-                self.suspended_count = getattr(self, 'suspended_count', 0) + 1
+                # 凌晨也會讀昨天的清單，昨天就該開的那些不算在今天的停駛班數裡
+                if dep_dt >= today_start:
+                    self.suspended_count = getattr(self, 'suspended_count', 0) + 1
                 continue
 
             display_type = raw_type
@@ -458,20 +514,13 @@ class handler(BaseHTTPRequestHandler):
             if "區間快" in raw_type: display_type, type_color = "區間快", "#0076B2"
             elif "區間" in raw_type: display_type, type_color = "區間車", "#0076B2"
             elif "普悠瑪" in raw_type: display_type, type_color = "普悠瑪", "#9C1637"
-            elif "3000" in raw_type: display_type, type_color = "自強3000", "#ffffff"
-            elif "自強" in raw_type: display_type, type_color = "自強號", "#DF3F1F"
             elif "太魯閣" in raw_type: display_type, type_color = "太魯閣", "#9C1637"
+            # 「自強(DMU2800、2900、3000型…)」是柴聯自強號，不是新自強 EMU3000
+            elif "3000" in raw_type and "DMU" not in raw_type: display_type, type_color = "自強3000", "#ffffff"
+            elif "自強" in raw_type: display_type, type_color = "自強號", "#DF3F1F"
             elif "莒光" in raw_type: display_type, type_color = "莒光號", "#FF8C00"
 
-            raw_delay = int(delays.get(no, 0))
-            dep_dt = datetime.strptime(f"{date_str} {dep_time}", "%Y-%m-%d %H:%M").replace(tzinfo=TW_TZ)
-            arr_dt = datetime.strptime(f"{date_str} {arr_time}", "%Y-%m-%d %H:%M").replace(tzinfo=TW_TZ)
-
-            if fix_crossing_night:
-                if dep_time < "12:00": dep_dt += timedelta(days=1)
-                if arr_time < "12:00": arr_dt += timedelta(days=1)
-
-            if arr_dt < dep_dt: arr_dt += timedelta(days=1)
+            raw_delay = _flag(delays.get(no))  # TDX 偶爾給空值，不能讓整個查詢失敗
             time_diff_seconds = (dep_dt - now_aware).total_seconds()
             
             if time_diff_seconds > 21600: delay = 0
@@ -637,14 +686,7 @@ class handler(BaseHTTPRequestHandler):
     def tdx_check(self, data):
         """開發者用：直接看 TDX 回傳的停駛欄位和營運通阻原始資料，確認程式有對上。"""
         now_aware = datetime.now(timezone.utc).astimezone(TW_TZ)
-        token = {"v": None}
-        def get_headers():
-            if not token["v"]:
-                cached = redis_client.get(TOKEN_KEY)
-                token["v"] = cached.decode('utf-8') if cached else self.fetch_token()
-                if not token["v"]:
-                    raise Exception("Auth Failed")
-            return {'authorization': f'Bearer {token["v"]}'}
+        get_headers = header_source(redis_client.get(TOKEN_KEY))
 
         out = {"time": now_aware.strftime("%Y-%m-%d %H:%M:%S"),
                "server_region": os.environ.get('VERCEL_REGION', '（未知）')}
@@ -705,6 +747,11 @@ class handler(BaseHTTPRequestHandler):
                 out["sample_train_info_keys"] = sorted(items[0].get('TrainInfo', {}).keys())
                 st = items[0].get('StopTimes') or [{}]
                 out["sample_stop_keys"] = sorted(st[0].keys())
+                # 午夜後的班次：確認 TDX 有沒有給始發站（is_next_day 靠它判斷日期），沒有這種班次就換一條深夜有車的路線查
+                out["overnight_sample"] = [
+                    {"no": i["TrainInfo"].get("TrainNo"), "origin": i["TrainInfo"].get("StartingStationID"), "overnight_station": i["TrainInfo"].get("OverNightStationID"),
+                     "stops": [f"{x.get('StopSequence')}|{x.get('StationID')}|{x.get('DepartureTime')}" for x in i.get('StopTimes', [])][:30]}
+                    for i in items if any(x.get('StationID') == start and (x.get('DepartureTime') or '9') < OVERNIGHT_END for x in i.get('StopTimes', []))][:3]
         except Exception as e:
             out["timetable_error"] = str(e)
         if out.get("train_count") == 0:
@@ -731,14 +778,7 @@ class handler(BaseHTTPRequestHandler):
 
     def station_check(self):
         """開發者用：拿 TDX 官方車站資料，跟 stations.py 的站碼逐站比對。"""
-        token = {"v": None}
-        def get_headers():
-            if not token["v"]:
-                cached = redis_client.get(TOKEN_KEY)
-                token["v"] = cached.decode('utf-8') if cached else self.fetch_token()
-                if not token["v"]:
-                    raise Exception("Auth Failed")
-            return {'authorization': f'Bearer {token["v"]}'}
+        get_headers = header_source(redis_client.get(TOKEN_KEY))
         try:
             res = tdx_get(f"{API_BASE_V3}/Station", get_headers())
             if res.status_code != 200:
@@ -779,7 +819,6 @@ class handler(BaseHTTPRequestHandler):
         start_station = params.get('start', [''])[0]
         end_station = params.get('end', [''])[0]
         want_next_day = params.get('next_day', ['0'])[0] == '1'
-        raw_mode = params.get('mode', ['Query'])[0]
 
         if not CLIENT_ID or not CLIENT_SECRET: return self.send_error_response("Missing Env")
         start_id = STATION_MAP.get(start_station)
@@ -805,19 +844,13 @@ class handler(BaseHTTPRequestHandler):
             self.send_header('Content-type', 'application/json')
             self.send_header('Access-Control-Allow-Origin', '*')
             self.send_header('Cache-Control', 'no-store')
-            self.send_header('Retry-After', str(QUERY_RATE_WINDOW))
+            self.send_header('Retry-After', str(QUERY_RATE_WINDOW - int(time.time() % QUERY_RATE_WINDOW)))
             self.end_headers()
             self.wfile.write(json.dumps({"error": "Too Many Requests"}).encode())
             return
 
         # token 只有在真的要打 TDX 時才拿；全部命中快取就完全不用
-        token_box = {"token": cached[TOKEN_KEY].decode('utf-8') if TOKEN_KEY in cached else None}
-        def get_headers():
-            if not token_box["token"]:
-                token_box["token"] = self.fetch_token()
-                if not token_box["token"]:
-                    raise Exception("Auth Failed")
-            return {'authorization': f'Bearer {token_box["token"]}'}
+        get_headers = header_source(cached.get(TOKEN_KEY))
 
         def route(date_str):
             return self.get_route_timetable(start_id, end_id, date_str, cached.get(route_key(start_id, end_id, date_str)), get_headers)
@@ -837,8 +870,7 @@ class handler(BaseHTTPRequestHandler):
             delay_failed = False
             delay_status = "Unknown"
             try:
-                allow_v2 = (raw_mode != "load_next_day")
-                delays, delay_status = self.get_delays(cached.get(DELAY_KEY), get_headers, allow_api=allow_v2)
+                delays, delay_status = self.get_delays(cached.get(DELAY_KEY), get_headers)
             except Exception as e:
                 delay_failed, delay_status = True, "Failed"
 
@@ -846,10 +878,11 @@ class handler(BaseHTTPRequestHandler):
 
             processed = []
             if raw_yest:
-                processed.extend(self.process_daily_list(raw_yest, yesterday_str, start_id, end_id, delays, now_aware, fix_crossing_night=True))
+                processed.extend(self.process_daily_list(raw_yest, yesterday_str, start_id, end_id, delays, now_aware))
             processed.extend(self.process_daily_list(raw_today, today_str, start_id, end_id, delays, now_aware))
             if raw_tmrw:
-                processed.extend(self.process_daily_list(raw_tmrw, tomorrow_str, start_id, end_id, delays, now_aware))
+                # 誤點資料是今天正在跑的車，同車次明天那班不能套
+                processed.extend(self.process_daily_list(raw_tmrw, tomorrow_str, start_id, end_id, {}, now_aware))
 
             unique_dict = {f"{p['sort_key']}_{p['no']}": p for p in processed}
             final_result = []
@@ -908,5 +941,4 @@ class handler(BaseHTTPRequestHandler):
         self.send_header('Cache-Control', 'no-store')
         self.end_headers()
         # 原本沒有內容，前端 res.json() 會解析失敗，回報紀錄看不到真正的錯誤
-        self.wfile.write(json.dumps({"error": msg}).encode())
         self.wfile.write(json.dumps({"error": msg}).encode())

@@ -1,3 +1,5 @@
+import io
+import json
 import os
 import sys
 import types
@@ -130,13 +132,47 @@ class ProcessTests(unittest.TestCase):
         self.assertEqual(out[0]["act_dep"], "00:10")
         self.assertEqual(out[0]["dep_date"], "2026-10-29")
 
-    def test_next_day_list_morning_times_belong_to_tomorrow(self):
-        out, _ = process([train(dep="06:00", arr="07:00")], date="2026-10-28", fix_crossing_night=True)
-        self.assertEqual(out[0]["dep_date"], "2026-10-29")
+    def test_after_midnight_stop_belongs_to_next_day(self):
+        # 23:01 從 0900 開，00:12 到我們這站：TDX 編在始發那天的清單裡，日期要加一天
+        t = train(dep="00:12", arr="00:49")
+        t["TrainInfo"]["StartingStationID"] = "0900"
+        t["StopTimes"].insert(0, {"StationID": "0900", "DepartureTime": "23:01"})
+        out, _ = process([t], now=datetime(2026, 10, 28, 23, 50, tzinfo=TW))
+        self.assertEqual((out[0]["dep_date"], out[0]["arr_date"]), ("2026-10-29", "2026-10-29"))
+
+    def test_overnight_origin_rules(self):
+        first = lambda dep, **kw: dict({"StationID": "1000", "DepartureTime": dep}, **kw)
+        cases = [
+            ({"StartingStationID": "1000"}, [first("00:20")], "00:20", False),    # 自己就是始發站（跨夜加班車）
+            ({}, [first("00:20", StopSequence=1)], "00:20", False),
+            ({"StartingStationID": "0900"}, [first("00:12", StopSequence=1)], "00:12", True),  # 站序重編過，不能當始發站
+            ({}, [first("00:12", StopSequence=9)], "00:12", True),
+            ({}, [first("00:12")], "00:12", True),
+            ({}, [first("04:05")], "04:05", False),
+            ({"StartingStationID": "0900"}, [{"StationID": "0900", "DepartureTime": "22:00"}], "04:40", True),
+            ({"StartingStationID": "0900"}, [{"StationID": "0900", "DepartureTime": "00:20"}], "01:30", False),
+        ]
+        for info, stops, dep, expected in cases:
+            self.assertEqual(index.is_next_day(info, stops, dep), expected, (info, stops, dep))
+
+    def test_yesterday_morning_train_stays_yesterday(self):
+        # 凌晨會一起讀昨天的清單：昨天 07:33 的車不能變成今天 07:33
+        out, _ = process([train(dep="07:33", arr="08:10")], now=datetime(2026, 10, 29, 0, 40, tzinfo=TW))
+        self.assertEqual(out[0]["dep_date"], "2026-10-28")
+
+    def test_suspended_count_ignores_yesterday(self):
+        now = datetime(2026, 10, 29, 0, 40, tzinfo=TW)
+        _, n = process([train(no="1", dep="15:00", arr="15:40", flag=1), train(no="2", dep="00:50", arr="01:20", flag=1)], now=now)
+        self.assertEqual(n, 1)
+
+    def test_bad_delay_value_is_zero(self):
+        for bad in (None, "", "abc"):
+            self.assertEqual(process([train()], {"123": bad})[0][0]["delay"], 0)
 
     def test_train_types(self):
         cases = {"區間快": "區間快", "區間車": "區間車", "普悠瑪": "普悠瑪", "自強3000": "自強3000",
-                 "自強": "自強號", "太魯閣": "太魯閣", "莒光": "莒光號"}
+                 "自強": "自強號", "太魯閣": "太魯閣", "莒光": "莒光號", "自強(太魯閣)": "太魯閣",
+                 "自強(DMU2800、2900、3000型柴聯及 EMU型電車自強號)": "自強號", "新自強(EMU3000)": "自強3000"}
         for raw, shown in cases.items():
             out, _ = process([train(type_zh=raw)])
             self.assertEqual(out[0]["type"], shown, raw)
@@ -150,10 +186,6 @@ class RouteKeyTests(unittest.TestCase):
         k = index.route_key("1000", "1210", "2026-10-28")
         self.assertNotEqual(k, index.route_key("1210", "1000", "2026-10-28"))
         self.assertNotEqual(k, index.route_key("1000", "1210", "2026-10-29"))
-
-
-if __name__ == '__main__':
-    unittest.main()
 
 
 class EmptyRouteCacheTests(unittest.TestCase):
@@ -382,3 +414,125 @@ class V2FallbackTests(unittest.TestCase):
             self.assertEqual(index.fetch_v2_od("3360", "1020", "2026-11-24", lambda: {}), [])
         finally:
             index.tdx_get = orig
+
+
+class TdxTokenTests(unittest.TestCase):
+    """存著的 token 提早失效（TDX 回 401）要自己換新的，不能等它過期。"""
+
+    def setUp(self):
+        self._orig = (index.HTTP, index.redis_set)
+        index.redis_set = lambda *a: None
+        self.used = []
+        def get(url, headers, timeout):
+            self.used.append(headers["authorization"])
+            return types.SimpleNamespace(status_code=200 if headers["authorization"] == "Bearer new" else 401)
+        post = lambda *a, **k: types.SimpleNamespace(status_code=200, json=lambda: {"access_token": "new", "expires_in": 86400})
+        index.HTTP = types.SimpleNamespace(get=get, post=post)
+
+    def tearDown(self):
+        index.HTTP, index.redis_set = self._orig
+
+    def test_401_gets_new_token_and_later_calls_reuse_it(self):
+        get_headers = index.header_source(b"old")
+        self.assertEqual(index.tdx_get("u1", get_headers()).status_code, 200)
+        self.assertEqual(index.tdx_get("u2", get_headers()).status_code, 200)
+        self.assertEqual(self.used, ["Bearer old", "Bearer new", "Bearer new"])
+
+
+class AlertTimeoutTests(unittest.TestCase):
+    def test_slow_alert_does_not_try_second_url(self):
+        calls, saved = [], []
+        orig = (index.tdx_get, index.redis_set)
+        def get(url, headers, timeout=None):
+            calls.append(timeout)
+            raise index.requests.Timeout("慢")
+        index.tdx_get, index.redis_set = get, lambda k, v, ex: saved.append((v, ex))
+        try:
+            ctx = types.SimpleNamespace(fetch_alert_raw=lambda h: index.handler.fetch_alert_raw(None, h))
+            self.assertEqual(index.handler.get_alerts(ctx, None, dict, NOW), [])
+            self.assertEqual((calls, saved), ([index.ALERT_TIMEOUT], [("[]", index.ALERT_FAIL_TTL)]))
+        finally:
+            index.tdx_get, index.redis_set = orig
+
+
+class RedisTests(unittest.TestCase):
+    def setUp(self):
+        self._orig = (index.redis_client, index.time, index.redis_pause_until)
+
+    def tearDown(self):
+        index.redis_client, index.time, index.redis_pause_until = self._orig
+
+    def test_rate_limit_key_changes_every_window(self):
+        keys = []
+        pipe = types.SimpleNamespace(mget=lambda k: None, incr=keys.append, expire=lambda *a: None, execute=lambda: ([None], 1, True))
+        index.redis_client = types.SimpleNamespace(pipeline=lambda transaction: pipe)
+        for t in (600, 659, 660):
+            index.time = types.SimpleNamespace(time=lambda: t)
+            index.redis_mget_and_count(["a"], "rl:query:ip", 60)
+        self.assertEqual(keys, ["rl:query:ip:10", "rl:query:ip:10", "rl:query:ip:11"])
+
+    def test_skips_redis_for_a_while_after_failure(self):
+        calls = []
+        def broken(*a, **k):
+            calls.append(1)
+            raise index.redis.exceptions.TimeoutError("沒反應")
+        index.redis_client = types.SimpleNamespace(pipeline=broken, set=broken, get=broken)
+        self.assertEqual(index.redis_mget_and_count(["a"], "c", 60), ({}, 0))
+        index.redis_set("k", "v", 1)
+        self.assertEqual(len(calls), 1)
+
+    def test_connection_has_timeouts(self):
+        kw = index.make_redis("redis://localhost").connection_pool.connection_kwargs
+        self.assertEqual((kw["socket_timeout"], kw["socket_connect_timeout"]), (index.REDIS_TIMEOUT, index.REDIS_TIMEOUT))
+
+
+class QueryTests(unittest.TestCase):
+    """整個 do_GET 跑一次，TDX 換成假的。"""
+
+    def query(self, now, next_day=0, lists=None, delays=None, od_status=200):
+        class Clock(datetime):
+            @classmethod
+            def now(cls, tz=None):
+                return now.astimezone(tz)
+        def get(url, headers, timeout=None):
+            if "/Alert" in url: body = {"Alerts": []}
+            elif "/LiveTrainDelay" in url: body = [{"TrainNo": n, "DelayTime": d} for n, d in (delays or {}).items()]
+            else: return types.SimpleNamespace(status_code=od_status, headers={}, json=lambda: {"TrainTimetables": (lists or {}).get(url[-10:], [train(no="0", dep="23:59", arr="23:59")])})
+            return types.SimpleNamespace(status_code=200, headers={}, json=lambda: body)
+        orig = (index.datetime, index.tdx_get, index.fetch_token, index.redis_client, index.CLIENT_ID, index.CLIENT_SECRET)
+        index.datetime, index.tdx_get, index.fetch_token, index.redis_client, index.CLIENT_ID, index.CLIENT_SECRET = Clock, get, lambda: "t", None, "x", "x"
+        try:
+            h = index.handler.__new__(index.handler)
+            h.path, h.headers, h.wfile, h.client_address = f"/api/index?start=%E8%87%BA%E5%8C%97&end=%E4%B8%AD%E5%A3%A2&next_day={next_day}", {}, io.BytesIO(), ("ip", 0)
+            h.send_response = lambda code: setattr(h, "code", code)
+            h.send_header = lambda *a: None
+            h.end_headers = lambda: None
+            h.do_GET()
+            return h.code, json.loads(h.wfile.getvalue())
+        finally:
+            index.datetime, index.tdx_get, index.fetch_token, index.redis_client, index.CLIENT_ID, index.CLIENT_SECRET = orig
+
+    def od(self, no, dep, arr):
+        t = train(no=no, dep=dep, arr=arr)
+        t["StopTimes"][0]["StationID"], t["StopTimes"][1]["StationID"] = index.STATION_MAP["臺北"], index.STATION_MAP["中壢"]
+        return t
+
+    def test_around_midnight(self):
+        lists = {"2026-10-28": [self.od("7", "07:33", "08:10"), self.od("9", "00:12", "00:49")],
+                 "2026-10-29": [self.od("9", "00:12", "00:49"), self.od("5", "05:40", "06:20")]}
+        _, before = self.query(datetime(2026, 10, 28, 23, 50, tzinfo=TW), lists=lists)
+        self.assertEqual([(t["no"], t["dep_date"]) for t in before["trains"]], [("7", "2026-10-28"), ("9", "2026-10-29")])
+        _, after = self.query(datetime(2026, 10, 29, 0, 5, tzinfo=TW), lists=lists)
+        self.assertEqual([(t["no"], t["dep_date"]) for t in after["trains"]], [("9", "2026-10-29"), ("5", "2026-10-29")])
+
+    def test_next_day_keeps_delays_but_not_for_tomorrow(self):
+        lists = {"2026-10-28": [self.od("5", "23:30", "23:59")], "2026-10-29": [self.od("5", "05:00", "05:40")]}
+        _, r = self.query(datetime(2026, 10, 28, 23, 20, tzinfo=TW), next_day=1, lists=lists, delays={"5": 12})
+        self.assertEqual([(t["act_dep"], t["delay"]) for t in r["trains"]], [("23:42", 12), ("05:00", 0)])
+
+    def test_error_body_is_one_json(self):
+        self.assertEqual(self.query(NOW, od_status=500), (500, {"error": "Timetable Error: 500"}))
+
+
+if __name__ == '__main__':
+    unittest.main()
