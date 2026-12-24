@@ -102,7 +102,8 @@ body.nostation #btnAction, body.nostation .swap { visibility: hidden; }
 .home-favs-head button.done { color: var(--accent); font-weight: 600; }
 .home-fav { position: relative; height: 58px; border-bottom: 1px solid var(--line); background: var(--bg); overflow: hidden; }
 .fav-inner { position: relative; z-index: 1; display: flex; align-items: center; height: 100%; background: var(--bg); touch-action: pan-y; transition: transform .2s ease-out; }
-.swipe-del { position: absolute; top: 0; right: 0; bottom: 0; width: 80px; background: var(--alert); color: #000; font-size: 14px; font-weight: 600; }
+/* 內縮 1px：倍率不是整數的螢幕（多數 Android）邊緣會透出一條紅線 */
+.swipe-del { position: absolute; top: 1px; right: 1px; bottom: 1px; width: 79px; background: var(--alert); color: #000; font-size: 14px; font-weight: 600; }
 .home-favs.editing .swipe-del { display: none; }
 .home-fav:first-of-type { border-top: 1px solid var(--line); }
 .home-fav .go { flex: 1; display: flex; align-items: center; gap: 10px; height: 100%; font-size: 20px; font-weight: 600; text-align: left; min-width: 0; white-space: nowrap; }
@@ -253,7 +254,7 @@ body.tick-b .led-dot.bottom { opacity: 1; box-shadow: 0 0 6px var(--accent); }
     box-shadow: 0 6px 24px rgba(0,0,0,.8); z-index: 950; opacity: 0; pointer-events: none; transition: opacity .2s, transform .2s; touch-action: none;
 }
 .undo-bar.show { opacity: 1; transform: translate(-50%, 0); pointer-events: auto; }
-.undo-bar span { overflow: hidden; text-overflow: ellipsis; }
+#undoText { overflow: hidden; text-overflow: ellipsis; }
 .undo-bar button { height: 100%; padding: 0 18px; color: var(--accent); font-weight: 700; font-size: 14px; border-left: 1px solid #ccc; }
 .undo-bar .route-arrow { margin: 0 4px; }
 .toast-msg {

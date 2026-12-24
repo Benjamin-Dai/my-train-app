@@ -15,3 +15,16 @@ jobs:
           python-version: "3.12"
       - run: pip install -r requirements.txt
       - run: python -m unittest discover -s tests -v
+
+  # 用瀏覽器實際操作網頁（後端是真的，TDX 和時間是假的）
+  e2e:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: pip install -r requirements.txt playwright
+      - run: python -m unittest discover -s tests/e2e -v
+        env:
+          E2E_CHANNEL: chrome   # 用機器上已經裝好的 Chrome，不用另外下載
