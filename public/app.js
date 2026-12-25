@@ -916,6 +916,32 @@ function scheduleRetry(text, nextDay, first) {
 }
 
 
+// 坐幾分鐘。發車和抵達都加上誤點了，相減就是實際坐多久；跨過午夜也算得對
+function rideMinutes(dep, arr) {
+    const [h1, m1, h2, m2] = `${dep}:${arr}`.split(':').map(Number);
+    return (h2 * 60 + m2 - h1 * 60 - m1 + 1440) % 1440;
+}
+function rideText(dep, arr) {
+    const min = rideMinutes(dep, arr), h = Math.floor(min / 60), m = min % 60;
+    if (!min) return '';                    // 缺時間就不寫
+    return '坐 ' + [h ? `${h} 小時` : '', m ? `${m} 分` : ''].filter(Boolean).join(' ');
+}
+// 還沒開的車裡，最早到的那一班；只剩一班沒得比，不標
+function firstToArrive(trains, nowSec) {
+    const left = trains.filter(t => t.sort_key >= nowSec && rideMinutes(t.act_dep, t.act_arr));
+    const arrive = t => t.sort_key + rideMinutes(t.act_dep, t.act_arr) * 60;
+    return left.length > 1 ? left.reduce((a, b) => arrive(b) < arrive(a) ? b : a) : null;
+}
+// 一班車的內容，班次列表和教學共用
+function rowInner({ type, color, no, dep, arr, led, departed, plus1 = '', side = '' }) {
+    return `${led ? '<div class="led"><div class="led-dot top"></div><div class="led-dot bottom"></div></div>' : ''}
+                    <div class="r-meta"><span class="r-type" style="color:${color}">${type}</span><span>${no}</span></div>
+                    <div class="r-side">${side}</div>
+                    <div class="r-time"><span class="r-dep">${formatTime(dep)}</span><span class="r-arr">${formatTime(arr)}${plus1}</span></div>
+                    <div class="r-ride">${departed ? '' : rideText(dep, arr)}</div>`;
+}
+const lateText = (min, orig) => `晚 ${min} 分 <span class="o">原定 ${formatTime(orig)}</span>`;
+
 function renderCards(data) {
     if(data.trains) store.set(LS_SKELETON_COUNT, data.trains.length);
 
@@ -961,6 +987,7 @@ function renderCards(data) {
 
     let html = '';
     let shown = 0, anyArriving = false, foundFirstActive = false, shownDivider = false;
+    const first = firstToArrive(trains, nowSec);
     trains.forEach(t => {
         const diffSec = t.sort_key - nowSec;
         const diffMin = Math.floor(diffSec / 60);
@@ -988,19 +1015,15 @@ function renderCards(data) {
         if (isLate) cls.push('late');
         if (isArriving) cls.push('arriving');
 
-        const led = isArriving ? '<div class="led"><div class="led-dot top"></div><div class="led-dot bottom"></div></div>' : '';
         const typeColor = t.color && t.color.toLowerCase() !== '#ffffff' ? t.color : '#ddd';
-        const side = isDeparted ? '已發車' : (isLate ? `晚 ${t.delay} 分<span class="o">原定 ${formatTime(t.sch_dep)}</span>` : '');
+        const side = isDeparted ? '已發車' : (t === first ? '<b>最早到</b> ' : '') + (isLate ? lateText(t.delay, t.sch_dep) : '');
         const url = `https://railway.chienwen.net/taiwan/train/TRA-${encodeURIComponent(t.no)}/live`;
         // 隔天才到：舊快取沒有日期就比時間
         const nextDayArr = t.dep_date && t.arr_date ? t.arr_date > t.dep_date : t.act_arr < t.act_dep;
         const plus1 = nextDayArr ? '<sup class="d1" aria-label="隔天">+1</sup>' : '';
 
         html += `<a class="${cls.join(' ')}" style="--tc:${typeColor}" href="${url}" target="_blank" rel="noopener" ${activeId} onclick="return openTrainLink(event, this)">
-                    ${led}
-                    <div class="r-time"><span class="r-dep">${formatTime(t.act_dep)}</span><span class="r-arr">${formatTime(t.act_arr)}${plus1}</span></div>
-                    <div class="r-meta"><span class="r-type" style="color:${typeColor}">${t.type}</span><span>${t.no}</span></div>
-                    <div class="r-side">${side}</div>
+                    ${rowInner({ type: t.type, color: typeColor, no: t.no, dep: t.act_dep, arr: t.act_arr, plus1, side, led: isArriving, departed: isDeparted })}
                     <span class="sr-only">（外部網站，開新分頁）</span>
                 </a>`;
         shown++;
@@ -1697,10 +1720,7 @@ function modalOpen() { return document.getElementById('aboutModal').style.displa
 // 教學用的示範班次（不依賴真實資料，每一步都看得到）
 function demoRow({ type, color, no, dep, arr, late, orig, led, tap }) {
     return `<div class="row${late ? ' late' : ''}${tap ? ' tap' : ''}" style="--tc:${color}">
-                ${led ? '<div class="led"><div class="led-dot top"></div><div class="led-dot bottom"></div></div>' : ''}
-                <div class="r-meta"><span class="r-type" style="color:${color}">${type}</span><span>${no}</span></div>
-                <div class="r-time"><span class="r-dep">${formatTime(dep)}</span><span class="r-arr">${formatTime(arr)}</span></div>
-                <div class="r-side">${late ? `晚 ${late} 分<span class="o">原定 ${formatTime(orig)}</span>` : ''}</div>
+                ${rowInner({ type, color, no, dep, arr, led, side: late ? lateText(late, orig) : '' })}
             </div>`;
 }
 const COACH_STEPS = [
