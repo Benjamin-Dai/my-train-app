@@ -193,6 +193,11 @@ class PageTest(unittest.TestCase):
     def rows(self, cls=''):
         return self.page.locator(f'#cardList .row{cls}').count()
 
+    def notes(self):
+        """每一班右邊寫的字：（狀況, 坐多久）"""
+        return [tuple(' '.join(x.split()) for x in r) for r in self.js(
+            "[...document.querySelectorAll('#cardList .row')].map(r => ['.r-side', '.r-ride'].map(q => r.querySelector(q).innerText))")]
+
 
 class SearchTests(PageTest):
     def test_pick_stations_and_search(self):
@@ -261,6 +266,23 @@ class SearchTests(PageTest):
         world.trains = []                                           # 什麼都抓不到：不能說死
         self.route()
         self.assertIn('可能是資料暫缺', self.text('body'))
+
+    def test_ride_time_and_first_to_arrive(self):
+        p = self.open()
+        world.trains = [('1', '17:55', '18:20'), ('2', '18:10', '19:05'), ('3', '18:20', '18:50'), ('4', '23:30', '01:30')]
+        self.route()
+        self.assertEqual(self.notes(), [('已發車', ''), ('', '坐 55 分'), ('最早到', '坐 30 分'), ('', '坐 2 小時')])
+        world.delays = {'2': 4, '3': 25}                            # 3 變成 19:15 到，換 2 最早
+        self.pass_time(125)
+        p.click('#btnAction')
+        self.idle()
+        self.assertEqual(self.notes()[1:3], [('最早到 晚 4 分 原定 18:10', '坐 55 分'), ('晚 25 分 原定 18:20', '坐 30 分')])
+
+    def test_last_train_is_not_compared(self):
+        self.open()
+        world.trains = [('1', '17:55', '18:20'), ('2', '18:10', '19:15')]
+        self.route()
+        self.assertEqual(self.notes(), [('已發車', ''), ('', '坐 1 小時 5 分')])
 
     def test_reminder_after_switching_back(self):
         self.open()
@@ -416,6 +438,25 @@ class LayoutTests(PageTest):
         self.js('scrollTo(0, 1800)')
         p.wait_for_timeout(100)
         self.assertLess(self.js('stickyHeader.getBoundingClientRect().bottom / innerHeight'), 0.3)
+
+    def test_rows_fit_on_small_phones(self):
+        """最擠的情況：12 小時制、最早到又誤點、晚兩小時又隔天才到"""
+        p = self.open(storage={'tl_pref_is_24h': 'false'})
+        world.trains = [('1', '18:10', '19:30'), ('2', '18:20', '18:45'), ('3', '19:25', '22:50')]
+        world.delays = {'2': 12, '3': 125}
+        self.route()
+        self.assertIn('最早到 晚 12 分 原定', self.notes()[1][0])
+        for width in (320, 360, 390):
+            p.set_viewport_size({'width': width, 'height': 700})
+            rows = self.js("""() => [...document.querySelectorAll('#cardList .row')].map(r => {
+                const box = q => { const t = document.createRange(); t.selectNodeContents(r.querySelector(q)); return t.getBoundingClientRect(); };
+                const [type, side, time, ride, row] = [box('.r-meta'), box('.r-side'), box('.r-time'), box('.r-ride'), r.getBoundingClientRect()];
+                return { height: row.height, top: side.width ? side.left - type.right : 99, bottom: ride.left - time.right, right: row.right - Math.max(side.right, ride.right) };
+            })""")
+            self.assertLess(max(r['height'] for r in rows) - min(r['height'] for r in rows), 0.5, width)
+            self.assertGreater(min(r['top'] for r in rows), 3, width)           # 左右兩邊的字不能碰在一起
+            self.assertGreater(min(r['bottom'] for r in rows), 3, width)
+            self.assertGreater(min(r['right'] for r in rows), -1, width)        # 不能超出畫面
 
     def test_redraw_keeps_focus(self):
         self.open()
